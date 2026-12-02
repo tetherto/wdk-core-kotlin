@@ -140,8 +140,8 @@ class WdkCoreTest {
                 encryptedSeed = entropy.encryptedSeedBuffer,
                 config = config
             )
-            fail("Expected WdkError.RpcError for mismatched network key/blockchain")
-        } catch (e: WdkError.RpcError) {
+            fail("Expected WdkError.Worklet for mismatched network key/blockchain")
+        } catch (e: WdkError.Worklet) {
             assertTrue(
                 "Error should mention 'must match blockchain', got: ${e.message}",
                 e.message.contains("must match blockchain")
@@ -218,8 +218,8 @@ class WdkCoreTest {
                 encryptedSeed = entropy.encryptedSeedBuffer,
                 config = config
             )
-            fail("Expected WdkError.RpcError for mismatched bitcoin network key/blockchain")
-        } catch (e: WdkError.RpcError) {
+            fail("Expected WdkError.Worklet for mismatched bitcoin network key/blockchain")
+        } catch (e: WdkError.Worklet) {
             assertTrue(
                 "Error should mention 'must match blockchain', got: ${e.message}",
                 e.message.contains("must match blockchain")
@@ -298,8 +298,8 @@ class WdkCoreTest {
 
         try {
             wdkCore.registerWallet(config)
-            fail("Expected WdkError.RpcError for mismatched network key/blockchain")
-        } catch (e: WdkError.RpcError) {
+            fail("Expected WdkError.Worklet for mismatched network key/blockchain")
+        } catch (e: WdkError.Worklet) {
             assertTrue(
                 "Error should mention 'must match blockchain', got: ${e.message}",
                 e.message.contains("must match blockchain")
@@ -311,8 +311,8 @@ class WdkCoreTest {
     fun test16_rpcErrorHandling() = runBlocking {
         try {
             wdkCore.generateEntropyAndEncrypt(wordCount = 7)
-            fail("Expected WdkError.RpcError")
-        } catch (e: WdkError.RpcError) {
+            fail("Expected WdkError.Worklet")
+        } catch (e: WdkError.Worklet) {
             assertTrue(e.message.isNotEmpty())
         }
     }
@@ -358,8 +358,8 @@ class WdkCoreTest {
 
         try {
             wdkCore.registerWallet(config)
-            fail("Expected WdkError.RpcError because the WDK was fully disposed")
-        } catch (e: WdkError.RpcError) {
+            fail("Expected WdkError.Worklet because the WDK was fully disposed")
+        } catch (e: WdkError.Worklet) {
             assertTrue(
                 "Error should mention WDK not initialized, got: ${e.message}",
                 e.message.contains("not initialized")

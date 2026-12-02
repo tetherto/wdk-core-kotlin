@@ -83,6 +83,8 @@ class FakeWorklet private constructor(private val behaviour: Behaviour, holding:
     private val held = holding.associateWith { CompletableDeferred<Unit>() }
     private val stopRequested = CompletableDeferred<Unit>()
 
+    private lateinit var workletRpc: Rpc
+
     /** The session of the fake, as the `start` of the generated code returns it. */
     lateinit var session: WdkSession
         private set
@@ -103,6 +105,9 @@ class FakeWorklet private constructor(private val behaviour: Behaviour, holding:
     fun release(command: ULong) {
         held.getValue(command).complete(Unit)
     }
+
+    /** Sends an event to the host, as the worklet does with the events of its modules. */
+    suspend fun send(event: ULong, json: String) = workletRpc.event(event, json.toByteArray(Charsets.UTF_8))
 
     /**
      * Ends the fake as a worklet that crashed: its pipe closes and it reports an exit code,
@@ -165,7 +170,7 @@ class FakeWorklet private constructor(private val behaviour: Behaviour, holding:
         // The worklet end: the bare-stow control frames, and a bare-rpc session for the rest.
         val userData = Channel<ByteArray>(Channel.UNLIMITED)
         val writeUser: suspend (ByteArray) -> Unit = { end.write(Frame.encode(Frame.USER, it)) }
-        Rpc(Transport(userData.consumeAsFlow(), writeUser, {}), scope, onRequest = { answer(it, writeUser) })
+        workletRpc = Rpc(Transport(userData.consumeAsFlow(), writeUser, {}), scope, onRequest = { answer(it, writeUser) })
 
         scope.launch {
             val decoder = FrameDecoder()

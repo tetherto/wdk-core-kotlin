@@ -63,7 +63,7 @@ class WdkCoreLifecycleTest {
             // and after initializeWDK it derives the first Ethereum account of the test mnemonic.
             assertTrue("got $firstError", firstError == null || firstError is WdkError.WorkletStopped)
             assertEquals(2, worklets.size)
-            assertEquals("WDK_MANAGER_INIT", (withoutWallet as WdkError.RpcError).code)
+            assertEquals(WdkError.Code.WDK_MANAGER_INIT, (withoutWallet as WdkError.Worklet).code)
             assertEquals(KNOWN_ADDRESS, address)
         } finally {
             wdk.shutdown()
@@ -132,7 +132,7 @@ class WdkCoreLifecycleTest {
             val error = runCatching { wdk.resetWallets(ETHEREUM_CONFIG) }.exceptionOrNull()
 
             // Assert
-            assertEquals("WDK_MANAGER_INIT", (error as WdkError.RpcError).code)
+            assertEquals(WdkError.Code.WDK_MANAGER_INIT, (error as WdkError.Worklet).code)
         } finally {
             wdk.shutdown()
         }

@@ -2,10 +2,14 @@ package to.tether.wdk.core
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -274,24 +278,118 @@ class WdkCoreTest {
     // -- Errors of the worklet --
 
     @Test
-    fun aStructuredRejection_throwsItsCodeAndMessage() = test {
-        val rejection = """{"code":"WALLET_ERROR","name":"Error","message":"No wallet registered for blockchain: solana."}"""
-        val core = core(StartedWorklets(), Behaviour.Rejects(rejection, code = ""))
+    fun anErrorOfTheWorklet_carriesItsCodeNameMessageAndDetails() = test {
+        // Arrange: a worklet that rejects every request with the structured error of a wallet.
+        val rejection = """{"code":"WALLET_ERROR","name":"TransactionError","message":"No unspent outputs available.",""" +
+            """"details":{"reason":"INSUFFICIENT_BALANCE","status":402,"retryable":false}}"""
+        val core = core(StartedWorklets(), Behaviour.Rejects(rejection, code = "WALLET_ERROR"))
 
-        val error = failure<WdkError.RpcError> { core.getAddress(network = "solana") }
+        // Act
+        val error = failure<WdkError.Worklet> { ping(core) }
 
-        assertEquals("WALLET_ERROR", error.code)
-        assertEquals("No wallet registered for blockchain: solana.", error.message)
+        // Assert
+        assertEquals(WdkError.Code.WALLET_ERROR, error.code)
+        assertEquals("TransactionError", error.name)
+        assertEquals("No unspent outputs available.", error.message)
+        assertEquals(
+            mapOf(
+                "reason" to WdkError.Detail.Text("INSUFFICIENT_BALANCE"),
+                "status" to WdkError.Detail.Number(402.0),
+                "retryable" to WdkError.Detail.Bool(false)
+            ),
+            error.details
+        )
+        assertEquals("INSUFFICIENT_BALANCE", error.reason)
     }
 
     @Test
-    fun aRejectionWithoutStructure_keepsTheCodeAndTheTextOfTheRpcLayer() = test {
-        val core = core(StartedWorklets(), Behaviour.Rejects("Unknown command 3", code = "UNKNOWN_COMMAND"))
+    fun aRejectionWithoutTheStructuredError_keepsTheCodeAndTheTextOfTheRpcLayer() = test {
+        // Arrange: a worklet that rejects every request as bare-rpc rejects an unknown command.
+        val core = core(StartedWorklets(), Behaviour.Rejects("Unknown command", code = "UNKNOWN_COMMAND"))
 
-        val error = failure<WdkError.RpcError> { core.getAddress(network = "sepolia") }
+        // Act
+        val error = failure<WdkError.Worklet> { ping(core) }
 
-        assertEquals("UNKNOWN_COMMAND", error.code)
-        assertEquals("Unknown command 3", error.message)
+        // Assert
+        assertEquals(WdkError.Code("UNKNOWN_COMMAND"), error.code)
+        assertEquals("Error", error.name)
+        assertEquals("Unknown command", error.message)
+        assertEquals(emptyMap<String, WdkError.Detail>(), error.details)
+        assertNull(error.reason)
+    }
+
+    // -- Modules --
+
+    @Test
+    fun callModule_sendsTheModuleTheMethodAndTheArguments_andReturnsTheParsedResult() = test {
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(CALL_MODULE to PONG_REPLY)))
+
+        val result = core.callModule(methodName = "list", module = "addressBook", args = "[1]")
+
+        assertOneRequest(worklets, CALL_MODULE, """{"module":"addressBook","method":"list","args":"[1]"}""")
+        assertEquals("pong", result)
+    }
+
+    @Test
+    fun moduleEvents_deliversTheEventsOfTheModules_toEachCollectorThoseOfItsModule() = test {
+        // Arrange: a running worklet, a collector of every module and a collector of one module.
+        val worklets = StartedWorklets()
+        val core = core(worklets)
+        core.workletStart()
+        val allEvents = async(start = CoroutineStart.UNDISPATCHED) { core.moduleEvents().take(2).toList() }
+        val chatEvents = async(start = CoroutineStart.UNDISPATCHED) { core.moduleEvents(module = "chat").first() }
+
+        // Act: the worklet sends an event of each of two modules.
+        worklets[0].send(MODULE_EVENT, """{"module":"addressBook","event":"update","payload":"{\"count\":1}"}""")
+        worklets[0].send(MODULE_EVENT, """{"module":"chat","event":"message","payload":"null"}""")
+
+        // Assert
+        assertEquals(
+            listOf(
+                WdkModuleEvent(module = "addressBook", event = "update", payload = """{"count":1}"""),
+                WdkModuleEvent(module = "chat", event = "message", payload = "null")
+            ),
+            allEvents.await()
+        )
+        assertEquals(WdkModuleEvent(module = "chat", event = "message", payload = "null"), chatEvents.await())
+    }
+
+    @Test
+    fun aCollectorOfModuleEvents_alsoReceivesTheEventsOfTheWorkletThatReplacedTheFirst() = test {
+        // Arrange: a collector that started while the first worklet ran, and a second worklet.
+        val worklets = StartedWorklets()
+        val core = core(worklets)
+        core.workletStart()
+        val events = async(start = CoroutineStart.UNDISPATCHED) { core.moduleEvents().first() }
+        core.shutdown()
+        core.workletStart()
+
+        // Act
+        worklets[1].send(MODULE_EVENT, """{"module":"chat","event":"message","payload":"null"}""")
+
+        // Assert
+        assertEquals(WdkModuleEvent(module = "chat", event = "message", payload = "null"), events.await())
+    }
+
+    @Test
+    fun anEventTheCoreCannotRead_isDropped_andTheSessionGoesOn() = test {
+        // Arrange
+        val worklets = StartedWorklets()
+        val core = core(worklets, PONG)
+        core.workletStart()
+        val events = async(start = CoroutineStart.UNDISPATCHED) { core.moduleEvents().first() }
+
+        // Act: an event that is not JSON, one without its module, then a valid one.
+        worklets[0].send(MODULE_EVENT, "not json")
+        worklets[0].send(MODULE_EVENT, """{"event":"update"}""")
+        worklets[0].send(MODULE_EVENT, """{"module":"chat","event":"message"}""")
+        val reply = ping(core)
+
+        // Assert
+        assertEquals(WdkModuleEvent(module = "chat", event = "message", payload = null), events.await())
+        assertEquals("pong", reply)
+        assertEquals(1, worklets.count)
     }
 
     // -- Start --
@@ -634,6 +732,8 @@ class WdkCoreTest {
         const val REGISTER_WALLET: ULong = 8u
         const val REGISTER_PROTOCOL: ULong = 9u
         const val RESET_WDK_WALLETS: ULong = 10u
+        const val CALL_MODULE: ULong = 11u
+        const val MODULE_EVENT: ULong = 12u
 
         const val CONCURRENT_CALLS = 8
 
