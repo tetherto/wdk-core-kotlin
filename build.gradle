@@ -1,297 +1,108 @@
-plugins {
-    id 'com.android.library' version '8.6.1'
-    id 'org.jetbrains.kotlin.android' version '1.9.22'
+buildscript {
+    dependencies {
+        // The Kotlin version that AGP's built-in Kotlin compiles with. The Holepunch libraries
+        // below are built with 2.4, and an older compiler cannot read them.
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.20'
+    }
 }
 
-// BareKit (the Bare runtime for Android) is NOT committed — see "BareKit native lib auto-fetch"
-// below. Resolved up here because both the android {} block (jni libs) and the dependencies {}
-// block (classes.jar) need the same directory, and -PbareKitDir must move both together.
-def bareKitDir = file(project.findProperty('bareKitDir') ?: 'libs/bare-kit')
-def bareKitClassesJar = new File(bareKitDir, 'classes.jar')
-def bareKitTag = project.findProperty('bareKitTag')?.toString()
-def bareKitSha256 = project.findProperty('bareKitSha256')?.toString()?.toLowerCase()
+plugins {
+    id 'com.android.library' version '9.3.0'
+}
+
+allprojects {
+    group = 'com.github.tetherto.wdk-core-kotlin'
+    // JitPack builds a tag or a commit with its name in VERSION, and serves the artifacts under it.
+    version = System.getenv('VERSION') ?: '1.0.0-beta.1'
+}
 
 android {
-    namespace 'to.tether.wdk.core'
-    compileSdk 35
+    namespace = 'to.tether.wdk.core'
+    // The Holepunch libraries are built for these two values and their AARs require them.
+    compileSdk = 36
 
     defaultConfig {
-        minSdk 31
-        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        minSdk = 29
     }
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled = false
         }
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = '17'
-    }
-
-    sourceSets {
-        main {
-            jniLibs.srcDirs += ["src/main/addons", new File(bareKitDir, 'jni')]
-            assets.srcDirs += "src/main/assets"
-            java.srcDirs = ['src/main/java']
-            res.srcDirs = ['src/main/res']
-            manifest.srcFile 'src/main/AndroidManifest.xml'
-        }
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 }
 
-// --- Bundler-based build tasks ---
-// These re-run only when the JS side actually changes. Instead of guessing with
-// onlyIf, we declare each task's inputs/outputs and let Gradle's own up-to-date
-// check drive it: a task is skipped when its inputs+outputs are unchanged and
-// re-run when they change. So editing only Kotlin skips the whole JS pipeline,
-// while editing js/wdk.config.js, js/package.json or js/package-lock.json triggers
-// a reinstall/regenerate and the Copy tasks recopy the fresh output. The lockfile
-// is an input on purpose as without it existing checkouts would keep
-// shipping the old node_modules in the bundle. (`bash -lc` runs a login shell so the
-// nvm-managed Node is on PATH.) The ESM->CJS conversion (options.convertEsmToCjs
-// in js/wdk.config.js) keeps the bundle CommonJS: V8, the only engine this library
-// ships with, runs it as-is, and a CJS-only engine (JSC, QuickJS) would require it.
-// See js/README.md.
+// The bare-crypto addon of the worklet needs libc++_shared.so, and none of the Holepunch libraries
+// ships it: without it no worklet starts. The AAR carries the NDK's copy for the ABIs the worklet
+// is built for. It is taken from the NDK when the AAR is built, so that the binary is not in the
+// repository, and stripped as AGP strips a library when it packs an app.
+abstract class CopyLibcxx extends DefaultTask {
+    /** The target triple of each ABI, which names its folder in the sysroot of the NDK. */
+    private static final Map<String, String> TRIPLES = ['arm64-v8a': 'aarch64-linux-android', 'x86_64': 'x86_64-linux-android']
 
-tasks.register("npmInstall", Exec) {
-    workingDir "js"
-    commandLine "bash", "-lc", "npm install"
-    inputs.file("js/package.json")
-    inputs.file("js/package-lock.json")
-    outputs.dir("js/node_modules")
-}
-
-tasks.register("generateBundle", Exec) {
-    workingDir "js"
-    commandLine "bash", "-lc", "npm run generate"
-    dependsOn npmInstall
-    inputs.file("js/wdk.config.js")
-    inputs.file("js/package.json")
-    inputs.file("js/package-lock.json")
-    outputs.dir("js/.wdk-bundle")
-    outputs.dir("js/android-addons")
-}
-
-// Copy tasks are incremental on their own: they recopy exactly when generateBundle
-// produces new output and are skipped otherwise. copyAddons is a Sync, not a Copy:
-// it makes src/main/addons match js/android-addons exactly, so an addon that a
-// dependency bump or a removed wallet package no longer produces is deleted
-// instead of staying behind as a stale .so in the APK.
-tasks.register("copyAddons", Sync) {
-    from "js/android-addons"
-    into "src/main/addons"
-    dependsOn generateBundle
-}
-
-tasks.register("copyBundle", Copy) {
-    from "js/.wdk-bundle/wdk-worklet.bundle"
-    into "src/main/assets"
-    rename { "wdk.bundle" }
-    dependsOn generateBundle
-}
-
-preBuild.dependsOn copyAddons, copyBundle
-
-// --- Test worklets ---
-// src/androidTest/fixtures/*.js are small worklets the instrumented tests start instead of the
-// real bundle (e.g. one that answers with an invalid frame). They are packed with bare-pack from
-// js/node_modules into a generated assets dir of the test APK, so only the JavaScript source is
-// committed — the same arrangement as wdk-core-swift's Tests/Fixtures. Pure JavaScript with no
-// addons, so one bundle serves every ABI. Not part of the library build: only the test APK's
-// asset merge depends on it.
-abstract class PackTestFixtures extends DefaultTask {
-    @InputDirectory abstract DirectoryProperty getFixturesDir()
-    @InputFile abstract RegularFileProperty getBarePack()
+    // The name of the folder is the version of the NDK, and stands for its content, which is too
+    // large to be an input.
+    @Input abstract Property<String> getNdkVersion()
+    @Internal abstract DirectoryProperty getNdk()
     @OutputDirectory abstract DirectoryProperty getOutputDir()
     @javax.inject.Inject abstract ExecOperations getExecOperations()
 
     @TaskAction
-    void pack() {
-        def out = outputDir.get().asFile
-        out.deleteDir()
-        out.mkdirs()
-        def barePackPath = barePack.get().asFile.absolutePath
-        fixturesDir.get().asFile.listFiles().findAll { it.name.endsWith('.js') }.sort().each { js ->
-            def bundle = new File(out, js.name.replaceFirst(/\.js$/, '.bundle'))
-            // bash -lc: login shell so the nvm-managed Node that bare-pack runs on is on PATH.
+    void copy() {
+        // The NDK holds one toolchain, in a folder named after the host it runs on.
+        File toolchain = new File(ndk.get().asFile, 'toolchains/llvm/prebuilt').listFiles().find { it.directory }
+        TRIPLES.each { abi, triple ->
+            File stripped = new File(outputDir.get().asFile, "${abi}/libc++_shared.so")
+            stripped.parentFile.mkdirs()
             execOperations.exec {
-                commandLine 'bash', '-lc', "'${barePackPath}' --out '${bundle.absolutePath}' '${js.absolutePath}'"
+                commandLine new File(toolchain, 'bin/llvm-strip').absolutePath, '--strip-unneeded',
+                    '-o', stripped.absolutePath, new File(toolchain, "sysroot/usr/lib/${triple}/libc++_shared.so").absolutePath
             }
         }
     }
 }
 
-def packTestFixtures = tasks.register('packTestFixtures', PackTestFixtures) {
-    dependsOn npmInstall
-    fixturesDir = layout.projectDirectory.dir('src/androidTest/fixtures')
-    barePack = layout.projectDirectory.file('js/node_modules/.bin/bare-pack')
-    // outputDir is set by AGP below: a generated assets dir under build/ for the test APK.
+// The oldest NDK whose libc++_shared.so is aligned for 16 KB pages.
+def minNdkMajor = 27
+
+// Any NDK from that one on will do: the newest one installed in the SDK is used.
+def newestNdk = androidComponents.sdkComponents.sdkDirectory.map { sdk ->
+    def version = { File ndk -> ndk.name.tokenize('.').collect { it.isInteger() ? it as int : 0 } }
+    def installed = (sdk.dir('ndk').asFile.listFiles() ?: []).findAll { it.directory }
+    def usable = installed.findAll { version(it)[0] >= minNdkMajor }
+    if (usable.isEmpty()) {
+        throw new GradleException("Building wdk-core-kotlin takes libc++_shared.so from the Android NDK, version ${minNdkMajor} or newer. " +
+            "Install one with the SDK Manager of Android Studio or with sdkmanager. Found in ${sdk.dir('ndk').asFile}: " +
+            "${installed*.name.sort().join(', ') ?: 'none'}.")
+    }
+    usable.max { a, b -> [version(a), version(b)].transpose().findResult { x, y -> x <=> y ?: null } ?: 0 }
+}
+
+def copyLibcxx = tasks.register('copyLibcxx', CopyLibcxx) {
+    ndkVersion = newestNdk.map { it.name }
+    ndk.fileProvider(newestNdk)
 }
 
 androidComponents {
     onVariants(selector().all()) { variant ->
-        variant.androidTest?.sources?.assets?.addGeneratedSourceDirectory(packTestFixtures, { it.outputDir })
+        variant.sources.jniLibs.addGeneratedSourceDirectory(copyLibcxx, { it.outputDir })
     }
 }
-
-// --- BareKit native lib auto-fetch ---
-// WdkCore.kt compiles against to.holepunch.bare.kit.* (classes.jar) and packages the per-ABI
-// native libs (jni/) at runtime. Both come from BareKit's public GitHub releases
-// (holepunchto/bare-kit) — no secrets, all Gradle-native (no gh/curl/unzip needed on the host).
-// This runs at EXECUTION time only — never on an Android Studio Gradle sync — and is
-// skipped whenever the lib already exists, so it's a one-time fetch per clone. On a fresh clone the
-// IDE shows the BareKit imports unresolved until the first ./gradlew build populates the jar, for Android Studio
-// development - as it's not part of gradle sync you need to build it before writing your code on top of this library.
-// Potential TODO: add a fallback in dependencies so gradle sync can resolve the BareKit download.
-//
-// Engine: V8 only. This line of the library runs on the BareKit 2.x releases, whose Android prebuild
-// ships V8 (the `android/` dir of prebuilds.zip). BareKit 3.x is a different distribution (no
-// prebuilds.zip; Android arrives through bare-stow + bare-kit-kotlin) and is adopted in phase 3b of
-// tetherto/wdk-worklet-bundler#84, so 3.x tags are rejected here. To run another engine (QuickJS, JSC)
-// build BareKit 2.x yourself and point -PbareKitDir at it — not recommended, see README.md Step 2.
-//
-// Overrides: -PbareKitDir=<path> (use a pre-provisioned copy, including your own BareKit build),
-// -PbareKitTag=v2.<minor>.<patch> (pin a 2.x release instead of the newest one),
-// -PbareKitSha256=<hex> (expected SHA-256 of prebuilds.zip instead of the digest GitHub reports).
-
-// Removed with the move to V8 only. Fail at configuration time so a stale script or
-// gradle.properties entry is noticed instead of silently fetching V8.
-if (project.hasProperty('bareKitEngine')) {
-    throw new GradleException("-PbareKitEngine was removed: wdk-core-kotlin is V8 only on BareKit 2.x. " +
-        "To use your own BareKit build (e.g. QuickJS), point -PbareKitDir at it. See README.md, Step 2.")
-}
-if (bareKitTag != null && !(bareKitTag ==~ /v2\.\d+\.\d+/)) {
-    throw new GradleException("-PbareKitTag=${bareKitTag} is not a BareKit 2.x release tag (expected v2.<minor>.<patch>). " +
-        "BareKit 3.x publishes no prebuilds.zip and needs bare-stow; it arrives in phase 3b of " +
-        "tetherto/wdk-worklet-bundler#84. See README.md, Step 2.")
-}
-if (bareKitSha256 != null && !(bareKitSha256 ==~ /[0-9a-f]{64}/)) {
-    throw new GradleException("-PbareKitSha256 must be the SHA-256 of prebuilds.zip as 64 hex digits (got '${bareKitSha256}').")
-}
-
-tasks.register('fetchBareKit') {
-    description 'Fetch BareKit classes.jar + native libs (V8) from a 2.x GitHub release if missing, verifying the SHA-256 of prebuilds.zip.'
-    outputs.dir bareKitDir
-    // onlyIf is evaluated on EVERY run — including the very first, before Gradle has any task
-    // history. A present jar therefore always skips the task.
-    // Delete libs/bare-kit to force a re-fetch, e.g. after changing -PbareKitTag.
-    onlyIf { !bareKitClassesJar.exists() }
-    doLast {
-        // An explicit -PbareKitDir is the user's own copy (README.md, Step 2): it is never downloaded
-        // into, deleted or overwritten. Fail instead of fetching V8 over it.
-        if (project.hasProperty('bareKitDir')) {
-            throw new GradleException("-PbareKitDir=${bareKitDir}: classes.jar not found there. " +
-                "-PbareKitDir never downloads; it must hold BareKit's Android files in the layout from README.md, Step 2.")
-        }
-        // Small JSON calls against the GitHub REST API. Accept selects GitHub's JSON media type;
-        // User-Agent is required. Unauthenticated: public repo, well within the rate limit.
-        def github = { String path ->
-            def api = new URL("https://api.github.com/repos/holepunchto/bare-kit/${path}").openConnection()
-            api.setRequestProperty('User-Agent', 'wdk-core-kotlin-build')
-            api.setRequestProperty('Accept', 'application/vnd.github+json')
-            new groovy.json.JsonSlurper().parse(api.inputStream)
-        }
-
-        // 1) Resolve the release: the pinned 2.x tag, or else the newest 2.x release. "latest" is
-        //    NOT used on purpose — it points at 3.x, which has no prebuilds.zip (see above).
-        def release
-        if (bareKitTag) {
-            logger.lifecycle("fetchBareKit: resolving pinned release ${bareKitTag}")
-            release = github("releases/tags/${bareKitTag}")
-        } else {
-            logger.lifecycle("fetchBareKit: resolving the newest BareKit 2.x release")
-            def v2 = github("releases?per_page=100").findAll {
-                it.tag_name ==~ /v2\.\d+\.\d+/ && !it.draft && !it.prerelease
-            }
-            if (v2.isEmpty()) {
-                throw new GradleException("No BareKit 2.x release found via the GitHub API; pin one with -PbareKitTag=v2.<minor>.<patch>.")
-            }
-            // Highest semver wins (zero-padded components compare correctly as strings).
-            release = v2.max { it.tag_name.substring(1).tokenize('.').collect { String.format('%05d', it as int) }.join('.') }
-        }
-        def asset = release.assets.find { it.name == 'prebuilds.zip' }
-        if (asset == null) {
-            throw new GradleException("prebuilds.zip not found in BareKit release ${release.tag_name}")
-        }
-
-        // 2) Expected SHA-256 of prebuilds.zip. Default: the digest GitHub computed when the asset
-        //    was uploaded (the release API's asset.digest), so any 2.x tag is checked without a hash
-        //    kept here. That catches a corrupted or substituted download, not an asset replaced on
-        //    GitHub itself (the digest follows the asset): for that, pass -PbareKitSha256 with a
-        //    value you verified, which takes precedence.
-        def expectedSha256 = bareKitSha256
-        if (expectedSha256 == null) {
-            def digest = asset.digest?.toString()
-            if (digest == null || !digest.startsWith('sha256:')) {
-                throw new GradleException("GitHub reports no SHA-256 digest for ${asset.name} of ${release.tag_name}; " +
-                    "pass -PbareKitSha256=<hex> with a hash you verified to fetch it anyway.")
-            }
-            expectedSha256 = digest.substring('sha256:'.length()).toLowerCase()
-        }
-
-        // 3) Download call: stream the actual zip bytes (buffered chunks, low RAM) to a temp FILE
-        //    on disk (the OS temp dir, not build/), hashing them on the way — nothing platform-specific
-        //    reaches libs/bare-kit yet, and nothing does if the hash does not match.
-        def tmpZip = File.createTempFile('barekit-', '.zip')
-        try {
-            logger.lifecycle("fetchBareKit: downloading ${asset.name} (~${(asset.size / 1024 / 1024) as int} MB) from ${release.tag_name}")
-            def download = new URL(asset.browser_download_url).openConnection()
-            download.setRequestProperty('User-Agent', 'wdk-core-kotlin-build')
-            def sha256 = java.security.MessageDigest.getInstance('SHA-256')
-            new java.security.DigestInputStream(download.inputStream, sha256).withStream { input ->
-                tmpZip.withOutputStream { it << input }
-            }
-            def actualSha256 = sha256.digest().encodeHex().toString()
-            if (actualSha256 != expectedSha256) {
-                def source = bareKitSha256 != null ? "the -PbareKitSha256 you passed" : "the digest GitHub reports for the asset"
-                throw new GradleException("SHA-256 mismatch for ${asset.name} of ${release.tag_name}: expected ${expectedSha256} (${source}), " +
-                    "got ${actualSha256}. Nothing was written to ${bareKitDir}. Retry the build; if it persists, do not use this download.")
-            }
-            logger.lifecycle("fetchBareKit: SHA-256 of ${asset.name} verified: ${actualSha256}")
-
-            // 4) Extract ONLY android/bare-kit/** (the V8 Android build) into libs/bare-kit — other
-            //    platforms never reach that dir. If the dir isn't in the archive, fail listing what IS.
-            def platformDir = 'android'
-            def tree = zipTree(tmpZip)
-            def wanted = tree.matching { include "${platformDir}/bare-kit/**" }
-            if (wanted.isEmpty()) {
-                def available = new TreeSet<String>()
-                tree.visit { if (it.relativePath.segments.length > 0) available.add(it.relativePath.segments[0]) }
-                throw new GradleException("'${platformDir}/' not found in ${asset.name} of ${release.tag_name}. Available: ${available.join(', ')}.")
-            }
-            delete bareKitDir
-            copy {
-                from(wanted) {
-                    includeEmptyDirs = false
-                    eachFile { it.path = it.path.replaceFirst("^${platformDir}/bare-kit/", '') }
-                }
-                into bareKitDir
-            }
-            logger.lifecycle("fetchBareKit: extracted ${platformDir}/bare-kit from ${release.tag_name} -> ${bareKitDir}")
-        } finally {
-            tmpZip.delete()
-        }
-    }
-}
-
-// AGP's jni merge reads libs/bare-kit/jni directly (sourceSets above), so it must be ordered after the
-// fetch explicitly — the classes.jar `builtBy` below only orders the compile tasks.
-preBuild.dependsOn fetchBareKit
 
 dependencies {
-    api files(bareKitClassesJar) { builtBy 'fetchBareKit' }
+    // Both are in the signature of WdkSession. Bare Kit itself is not a dependency of the library:
+    // the app chooses its engine, and with it the Bare Kit artifact, when it generates the worklet.
+    api "com.github.holepunchto.bare-rpc-kotlin:bare-rpc-kotlin:${property('wdk.bareRpcVersion')}"
+    api "com.github.holepunchto.bare-stow-host-kotlin:bare-stow-host-kotlin:${property('wdk.bareStowHostVersion')}"
 
-    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0'
 
     testImplementation 'junit:junit:4.13.2'
-    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
-    androidTestImplementation 'androidx.test.espresso:espresso-core:3.7.0'
-    androidTestImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3'
+    // org.json is part of Android; the unit tests run on the JVM, where android.jar only has stubs.
+    testImplementation 'org.json:json:20250517'
 }

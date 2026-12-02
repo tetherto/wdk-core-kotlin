@@ -10,6 +10,7 @@ import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.MethodSorters
+import to.tether.wdk.worklet.WdkCore
 
 @RunWith(AndroidJUnit4::class)
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
@@ -28,7 +29,7 @@ class WdkCoreTest {
         @AfterClass
         @JvmStatic
         fun tearDown() {
-            wdkCore.close()
+            runBlocking { wdkCore.shutdown() }
         }
     }
 

@@ -1,0 +1,39 @@
+// An app that takes the worklet from the library module, without applying the plugin itself.
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'to.tether.wdk.integration'
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "to.tether.wdk.integration"
+        minSdk = 29
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // The ABIs the library module builds the worklet for. A module that applies the plugin
+        // gets them by default; this one does not apply it, and without them the app would also
+        // pack Bare Kit for the 32-bit ABIs, which have no addons.
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation project(':worklet')
+
+    androidTestImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
+}

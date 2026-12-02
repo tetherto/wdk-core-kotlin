@@ -1,0 +1,40 @@
+plugins {
+    id 'groovy'
+    id 'java-gradle-plugin'
+}
+
+java {
+    // The oldest Java a Gradle build of an app on AGP 8.12 or 9 runs on.
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+gradlePlugin {
+    plugins {
+        wdkCore {
+            id = 'to.tether.wdk.core'
+            implementationClass = 'to.tether.wdk.gradle.WdkCorePlugin'
+        }
+    }
+}
+
+// What the plugin has to know about the release it ships with: the version of the library it
+// adds to the app, and the versions of the Holepunch libraries that release was tested with.
+def pluginProperties = tasks.register('pluginProperties', WriteProperties) {
+    destinationFile = layout.buildDirectory.file('generated/wdk/plugin.properties')
+    property 'version', project.version.toString()
+    property 'bareKitVersion', providers.gradleProperty('wdk.bareKitVersion').get()
+    property 'bareStowHostVersion', providers.gradleProperty('wdk.bareStowHostVersion').get()
+    property 'bareRpcVersion', providers.gradleProperty('wdk.bareRpcVersion').get()
+}
+
+processResources {
+    from(pluginProperties) {
+        into 'to/tether/wdk/gradle'
+    }
+    // The pinned JavaScript toolchain ships inside the plugin, which copies it into the app.
+    from('../js') {
+        include 'package.json', 'package-lock.json', 'client-extension.js'
+        into 'to/tether/wdk/gradle/js'
+    }
+}
