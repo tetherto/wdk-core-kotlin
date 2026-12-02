@@ -1,6 +1,8 @@
 package to.tether.wdk.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -508,6 +510,118 @@ class WdkCoreTest {
         assertFalse(worklets[0].wasStopped)
     }
 
+    // -- Deadlines --
+
+    @Test
+    fun aCallWithADeadline_throwsATimeout_whenTheWorkletDoesNotAnswerInTime() = test {
+        val core = core(StartedWorklets(), Behaviour.Silent)
+
+        val error = failure<WdkError.Timeout> {
+            core.callMethod(methodName = "getTokenBalance", network = "ethereum", timeout = SHORT_DEADLINE)
+        }
+
+        assertEquals(TIMEOUT_MESSAGE, error.message)
+    }
+
+    @Test
+    fun getAddressAndGetBalance_giveTheirDeadlineToTheCall() = test {
+        val core = core(StartedWorklets(), Behaviour.Silent)
+
+        val addressError = failure<WdkError.Timeout> { core.getAddress(network = "ethereum", timeout = SHORT_DEADLINE) }
+        val balanceError = failure<WdkError.Timeout> { core.getBalance(network = "ethereum", timeout = SHORT_DEADLINE) }
+
+        assertEquals(TIMEOUT_MESSAGE, addressError.message)
+        assertEquals(TIMEOUT_MESSAGE, balanceError.message)
+    }
+
+    @Test
+    fun aDeadlineThatIsZeroOrNegative_timesOutAtOnce_andSendsNothing() = test {
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Silent)
+
+        val zeroError = failure<WdkError.Timeout> { core.getAddress(network = "ethereum", timeout = 0.seconds) }
+        val negativeError = failure<WdkError.Timeout> { core.getAddress(network = "ethereum", timeout = (-1).seconds) }
+
+        assertEquals(TIMEOUT_MESSAGE, zeroError.message)
+        assertEquals(TIMEOUT_MESSAGE, negativeError.message)
+        assertEquals(emptyList<Request>(), worklets[0].requests)
+    }
+
+    @Test
+    fun afterATimeout_theWorkletIsTold_andAnswersTheNextCall() = test {
+        // Arrange: a worklet that holds its answer to callMethod.
+        val worklets = StartedWorklets()
+        val core = core(worklets, holding = setOf(CALL_METHOD))
+
+        // Act: a call times out, then another call is made on the same core.
+        val timedOut = failure<WdkError.Timeout> {
+            core.callMethod(methodName = "ping", network = "none", timeout = SHORT_DEADLINE)
+        }
+        eventually { worklets[0].log.size == 2 }
+        core.workletStart()
+
+        // Assert
+        assertEquals(TIMEOUT_MESSAGE, timedOut.message)
+        assertEquals(1, worklets.count)
+        assertFalse(worklets[0].wasStopped)
+        assertEquals(listOf("received 3", "cancelled 3 TIMEOUT", "received 1", "answered 1"), worklets[0].log)
+    }
+
+    @Test
+    fun aDeadlineOfTheCaller_isACancellation_notATimeoutOfTheCore() = test {
+        // Arrange: a worklet that holds its answer to callMethod, and a call without a deadline.
+        val worklets = StartedWorklets()
+        val core = core(worklets, holding = setOf(CALL_METHOD))
+
+        // Act: the caller gives up by itself.
+        val error = failure<TimeoutCancellationException> { withTimeout(SHORT_DEADLINE) { ping(core) } }
+        eventually { worklets[0].log.size == 2 }
+
+        // Assert: the request is cancelled as the caller's own, and the worklet is told so.
+        assertEquals("Timed out waiting for 50 ms", error.message)
+        assertEquals(listOf("received 3", "cancelled 3 TIMEOUT"), worklets[0].log)
+    }
+
+    // -- Cancellation --
+
+    @Test
+    fun cancellingACall_throwsACancellation_andKeepsTheWorklet() = test {
+        // Arrange: a call that waits for an answer the worklet holds.
+        val worklets = StartedWorklets()
+        val core = core(worklets, holding = setOf(CALL_METHOD))
+        val call = async { ping(core) }
+        eventually { worklets.count == 1 && worklets[0].requests.size == 1 }
+
+        // Act: the call is cancelled, then another call is made on the same core.
+        call.cancel()
+        val error = failure<CancellationException> { call.await() }
+        eventually { worklets[0].log.size == 2 }
+        core.workletStart()
+
+        // Assert
+        assertEquals("DeferredCoroutine was cancelled", error.message)
+        assertEquals(1, worklets.count)
+        assertEquals(listOf("received 3", "cancelled 3 CANCELLED", "received 1", "answered 1"), worklets[0].log)
+    }
+
+    @Test
+    fun cancellingACallThatChangesTheWallet_letsTheNextOneThrough() = test {
+        // Arrange: initializeWDK waits for an answer the worklet holds.
+        val worklets = StartedWorklets()
+        val core = core(worklets, holding = setOf(INITIALIZE_WDK))
+        val initialize = async { core.initializeWDK(encryptionKey = "key", encryptedSeed = "seed", config = "{}") }
+        eventually { worklets.count == 1 && worklets[0].requests.size == 1 }
+
+        // Act: initializeWDK is cancelled, then dispose is called.
+        initialize.cancel()
+        val error = failure<CancellationException> { initialize.await() }
+        core.dispose()
+
+        // Assert
+        assertEquals("DeferredCoroutine was cancelled", error.message)
+        assertEquals(listOf("received 6", "cancelled 6 CANCELLED", "received 2", "answered 2"), worklets[0].log)
+    }
+
     private companion object {
         // The bare-rpc ids of the commands of the worklet.
         const val WORKLET_START: ULong = 1u
@@ -522,6 +636,11 @@ class WdkCoreTest {
         const val RESET_WDK_WALLETS: ULong = 10u
 
         const val CONCURRENT_CALLS = 8
+
+        /** A deadline that passes long before a worklet that holds its answer lets it go. */
+        val SHORT_DEADLINE = 50.milliseconds
+
+        const val TIMEOUT_MESSAGE = "Timeout: the worklet did not answer within the deadline of the call"
 
         const val MNEMONIC = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
         const val ADDRESS = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"

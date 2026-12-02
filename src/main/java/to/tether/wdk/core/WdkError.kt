@@ -21,6 +21,12 @@ sealed class WdkError(message: String) : Exception(message) {
         )
     }
 
+    /**
+     * The worklet did not answer within the deadline of the call. Only that call ended: the
+     * worklet was told to stop handling it, and keeps running.
+     */
+    class Timeout : WdkError("Timeout: the worklet did not answer within the deadline of the call")
+
     class RpcError(val code: String, override val message: String) : WdkError("RPC Error [$code]: $message")
     class InvalidResponse(message: String) : WdkError("Invalid Response: $message")
 }

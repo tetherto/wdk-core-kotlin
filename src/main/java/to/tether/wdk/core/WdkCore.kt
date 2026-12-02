@@ -3,11 +3,14 @@ package to.tether.wdk.core
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
 import to.holepunch.bare.rpc.RemoteException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Kotlin client for WDK operations.
@@ -58,8 +61,10 @@ class WdkCore(start: WdkWorkletStart) {
      * the answer.
      * A failed start is not kept: the callers that were waiting for it receive its error, and
      * the next call starts a new one.
+     * The deadline counts from the moment the request is sent: the start of the worklet has its
+     * own.
      */
-    private suspend fun request(command: Command, data: ByteArray, starting: Starting): ByteArray {
+    private suspend fun request(command: Command, data: ByteArray, timeout: Duration?, starting: Starting): ByteArray {
         val session = try {
             starting.await()
         } catch (e: Exception) {
@@ -69,8 +74,12 @@ class WdkCore(start: WdkWorkletStart) {
             throw WdkError.WorkletStopped(e)
         }
 
-        return try {
-            session.rpc.request(command.id, data)
+        val answer = try {
+            // A deadline that passes cancels the request as any cancellation does, and bare-rpc
+            // tells the worklet to stop handling it. A deadline that is zero or negative has
+            // already passed: the call times out at once.
+            if (timeout == null) session.rpc.request(command.id, data)
+            else withTimeoutOrNull(timeout) { session.rpc.request(command.id, data) }
         } catch (e: RemoteException) {
             throw rpcError(e)
         } catch (e: Exception) {
@@ -81,6 +90,9 @@ class WdkCore(start: WdkWorkletStart) {
             worklet.forget(starting)
             throw WdkError.WorkletStopped(e)
         }
+
+        // Only this request ended: the worklet keeps running.
+        return answer ?: throw WdkError.Timeout()
     }
 
     /**
@@ -91,7 +103,7 @@ class WdkCore(start: WdkWorkletStart) {
      * [WdkError.WorkletStopped] and is not sent to a new worklet.
      */
     private suspend fun requestInOrder(command: Command, data: ByteArray): ByteArray {
-        val queued = worklet.queue { starting -> request(command, data, starting) }
+        val queued = worklet.queue { starting -> request(command, data, timeout = null, starting) }
 
         return try {
             queued.await()
@@ -104,13 +116,16 @@ class WdkCore(start: WdkWorkletStart) {
     /**
      * Sends a command to the worklet and awaits its answer.
      * Multiple concurrent calls are supported: each gets its own answer.
+     *
+     * @param timeout The time to wait for the answer of a command that does not change the
+     *   wallet. Null waits without a deadline.
      */
-    private suspend fun call(command: Command, params: JSONObject): JSONObject {
+    private suspend fun call(command: Command, params: JSONObject, timeout: Duration? = null): JSONObject {
         val data = params.toString().toByteArray(Charsets.UTF_8)
 
         val response =
             if (command.changesWallet) requestInOrder(command, data)
-            else request(command, data, worklet.current())
+            else request(command, data, timeout, worklet.current())
 
         return try {
             JSONObject(String(response, Charsets.UTF_8))
@@ -147,9 +162,15 @@ class WdkCore(start: WdkWorkletStart) {
 
     // -- Public API --
 
+    /**
+     * Starts the worklet. This happens by itself on first use; call it to have the worklet
+     * running before other operations.
+     *
+     * @throws WdkError.Timeout If the worklet does not answer within [DEFAULT_READ_TIMEOUT].
+     */
     @Suppress("unused")
     suspend fun workletStart() {
-        call(Command.WORKLET_START, JSONObject())
+        call(Command.WORKLET_START, JSONObject(), DEFAULT_READ_TIMEOUT)
     }
 
     /**
@@ -164,11 +185,17 @@ class WdkCore(start: WdkWorkletStart) {
     @Suppress("unused")
     suspend fun shutdown(): Int? = worklet.stop()
 
+    /**
+     * Generates entropy and encrypts it, for a new wallet.
+     *
+     * @param wordCount The number of words of the mnemonic: 12 or 24.
+     * @throws WdkError.Timeout If the worklet does not answer within [DEFAULT_READ_TIMEOUT].
+     */
     @Suppress("unused")
     suspend fun generateEntropyAndEncrypt(wordCount: Int): EntropyResult {
         val result = call(Command.GENERATE_ENTROPY_AND_ENCRYPT, JSONObject().apply {
             put("wordCount", wordCount)
-        })
+        }, DEFAULT_READ_TIMEOUT)
 
         return EntropyResult(
             encryptionKey = result.optString("encryptionKey")
@@ -180,22 +207,32 @@ class WdkCore(start: WdkWorkletStart) {
         )
     }
 
+    /**
+     * Decrypts entropy and returns its mnemonic.
+     *
+     * @throws WdkError.Timeout If the worklet does not answer within [DEFAULT_READ_TIMEOUT].
+     */
     @Suppress("unused")
     suspend fun getMnemonicFromEntropy(encryptedEntropy: String, encryptionKey: String): String {
         val result = call(Command.GET_MNEMONIC_FROM_ENTROPY, JSONObject().apply {
             put("encryptedEntropy", encryptedEntropy)
             put("encryptionKey", encryptionKey)
-        })
+        }, DEFAULT_READ_TIMEOUT)
 
         return result.optString("mnemonic")
             .takeIf { it.isNotEmpty() } ?: throw WdkError.InvalidResponse("Invalid getMnemonicFromEntropy response")
     }
 
+    /**
+     * Derives the encrypted seed and entropy of a mnemonic, for an imported wallet.
+     *
+     * @throws WdkError.Timeout If the worklet does not answer within [DEFAULT_READ_TIMEOUT].
+     */
     @Suppress("unused")
     suspend fun getSeedAndEntropyFromMnemonic(mnemonic: String): SeedAndEntropyResult {
         val result = call(Command.GET_SEED_AND_ENTROPY_FROM_MNEMONIC, JSONObject().apply {
             put("mnemonic", mnemonic)
-        })
+        }, DEFAULT_READ_TIMEOUT)
 
         return SeedAndEntropyResult(
             encryptionKey = result.optString("encryptionKey")
@@ -216,13 +253,30 @@ class WdkCore(start: WdkWorkletStart) {
         })
     }
 
+    /**
+     * Calls a method of the wallet account of a network.
+     *
+     * @param methodName The method of the account.
+     * @param network The network name of the configuration.
+     * @param accountIndex The index of the account.
+     * @param args The arguments, as a JSON string.
+     * @param options The options, as a JSON string.
+     * @param timeout The time to wait for the answer. Null waits without a deadline, which is
+     *   the default because the method can be one that moves funds. A value that is zero or
+     *   negative times out at once.
+     * @return The result, parsed from the JSON the worklet answers with.
+     * @throws WdkError.Timeout If the worklet does not answer within [timeout]. The worklet is
+     *   told to stop handling the call, but a method that already started may still finish:
+     *   after a send that timed out, check the account before sending again.
+     */
     @Suppress("unused")
     suspend fun callMethod(
         methodName: String,
         network: String,
         accountIndex: Int = 0,
         args: String? = null,
-        options: String? = null
+        options: String? = null,
+        timeout: Duration? = null
     ): Any {
         val params = JSONObject().apply {
             put("methodName", methodName)
@@ -232,29 +286,53 @@ class WdkCore(start: WdkWorkletStart) {
             if (options != null) put("options", options)
         }
 
-        val result = call(Command.CALL_METHOD, params)
+        val result = call(Command.CALL_METHOD, params, timeout)
 
         return methodResult(result, "callMethod")
     }
 
+    /**
+     * Returns the address of an account.
+     *
+     * @param timeout The time to wait for the answer. Null waits without a deadline. A value
+     *   that is zero or negative times out at once.
+     * @throws WdkError.Timeout If the worklet does not answer within [timeout].
+     */
     @Suppress("unused")
-    suspend fun getAddress(network: String, accountIndex: Int = 0): String {
+    suspend fun getAddress(
+        network: String,
+        accountIndex: Int = 0,
+        timeout: Duration? = DEFAULT_READ_TIMEOUT
+    ): String {
         val result = callMethod(
             methodName = "getAddress",
             network = network,
-            accountIndex = accountIndex
+            accountIndex = accountIndex,
+            timeout = timeout
         )
 
         return result as? String
             ?: throw WdkError.InvalidResponse("Invalid address format")
     }
 
+    /**
+     * Returns the balance of an account.
+     *
+     * @param timeout The time to wait for the answer. Null waits without a deadline. A value
+     *   that is zero or negative times out at once.
+     * @throws WdkError.Timeout If the worklet does not answer within [timeout].
+     */
     @Suppress("unused")
-    suspend fun getBalance(network: String, accountIndex: Int = 0): String {
+    suspend fun getBalance(
+        network: String,
+        accountIndex: Int = 0,
+        timeout: Duration? = DEFAULT_READ_TIMEOUT
+    ): String {
         val result = callMethod(
             methodName = "getBalance",
             network = network,
-            accountIndex = accountIndex
+            accountIndex = accountIndex,
+            timeout = timeout
         )
 
         return result as? String
@@ -315,5 +393,15 @@ class WdkCore(start: WdkWorkletStart) {
                 put("blockchains", JSONArray(blockchains))
             }
         })
+    }
+
+    companion object {
+        /**
+         * The time a read call waits for its answer unless the call says otherwise.
+         * The calls that change the wallet have no deadline, and neither has [callMethod] unless
+         * it is given one: a method can move funds, and then it is safer to wait, or to cancel
+         * and check the account, than to report a failure that may not be one.
+         */
+        val DEFAULT_READ_TIMEOUT: Duration = 30.seconds
     }
 }

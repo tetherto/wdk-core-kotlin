@@ -13,6 +13,7 @@ import to.holepunch.bare.rpc.CommandRouter
 import to.holepunch.bare.rpc.IncomingRequest
 import to.holepunch.bare.rpc.RemoteException
 import to.holepunch.bare.rpc.Reply
+import to.holepunch.bare.rpc.RequestCancelledException
 import to.holepunch.bare.rpc.Rpc
 import to.holepunch.bare.rpc.Transport
 import to.holepunch.bare.stow.host.Frame
@@ -89,7 +90,7 @@ class FakeWorklet private constructor(private val behaviour: Behaviour, holding:
     /** The requests received so far. */
     val requests: List<Request> get() = received.toList()
 
-    /** What the fake did so far, in order: "received 6", "answered 6". */
+    /** What the fake did so far, in order: "received 6", "answered 6", "cancelled 3 TIMEOUT". */
     val log: List<String> get() = events.toList()
 
     /** Whether the fake was asked to stop, as `Ipc.terminate()` asks. */
@@ -118,19 +119,26 @@ class FakeWorklet private constructor(private val behaviour: Behaviour, holding:
             received += Request(command, String(request.data, Charsets.UTF_8))
             events += "received $command"
         }
-        held[command]?.await()
 
-        return when (behaviour) {
-            is Behaviour.Answers -> {
-                events += "answered $command"
-                Reply.Data((behaviour.replies[command] ?: "{}").toByteArray(Charsets.UTF_8))
+        return try {
+            held[command]?.await()
+
+            when (behaviour) {
+                is Behaviour.Answers -> {
+                    events += "answered $command"
+                    Reply.Data((behaviour.replies[command] ?: "{}").toByteArray(Charsets.UTF_8))
+                }
+                is Behaviour.Silent -> awaitCancellation()
+                is Behaviour.Rejects -> throw RemoteException(behaviour.message, behaviour.code, 0)
+                is Behaviour.SendsMalformedFrames -> {
+                    writeUser(ByteArray(4))
+                    awaitCancellation()
+                }
             }
-            is Behaviour.Silent -> awaitCancellation()
-            is Behaviour.Rejects -> throw RemoteException(behaviour.message, behaviour.code, 0)
-            is Behaviour.SendsMalformedFrames -> {
-                writeUser(ByteArray(4))
-                awaitCancellation()
-            }
+        } catch (e: RequestCancelledException) {
+            // The host told the worklet to stop handling the request.
+            events += "cancelled $command ${e.code}"
+            throw e
         }
     }
 
