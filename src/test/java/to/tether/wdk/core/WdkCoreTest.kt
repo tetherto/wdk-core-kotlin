@@ -713,6 +713,7 @@ class WdkCoreTest {
         // Act: initializeWDK is cancelled, then dispose is called.
         initialize.cancel()
         val error = failure<CancellationException> { initialize.await() }
+        eventually { worklets[0].log.size == 2 }
         core.dispose()
 
         // Assert

@@ -149,10 +149,12 @@ class FakeWorklet private constructor(private val behaviour: Behaviour, holding:
 
     /** Stops as a worklet that was asked to: reports its exit code and closes its pipe. */
     private fun stop() {
+        // Recorded first: the host's terminate() returns as soon as the pipe closes, which can be
+        // before this function has ended.
+        stopRequested.complete(Unit)
         end.write(Frame.control("exit", mapOf("code" to EXIT_CODE_WHEN_STOPPED)))
         end.close()
         session.ipc.exited(EXIT_CODE_WHEN_STOPPED)
-        stopRequested.complete(Unit)
     }
 
     private suspend fun start(register: CommandRouter.() -> Unit) {
