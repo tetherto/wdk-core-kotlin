@@ -21,6 +21,7 @@ import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import org.gradle.process.ExecResult
+import org.gradle.work.DisableCachingByDefault
 
 /**
  * Installs the pinned JavaScript toolchain in the work folder of the build, runs the bundler on
@@ -32,6 +33,7 @@ import org.gradle.process.ExecResult
  * version, the first time and whenever the toolchain of the plugin changes.
  */
 @CompileStatic
+@DisableCachingByDefault(because = 'It installs the packages of the app at their newest version, so its output depends on the day it runs.')
 abstract class GenerateWdkWorklet extends DefaultTask {
     /** The Node.js versions the bundler runs on, as its package.json states them. */
     private static final String NODE_VERSIONS = '^22.21.0 or >=24.9.0'

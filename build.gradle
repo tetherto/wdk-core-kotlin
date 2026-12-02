@@ -8,6 +8,7 @@ buildscript {
 
 plugins {
     id 'com.android.library' version '9.3.0'
+    id 'maven-publish'
 }
 
 allprojects {
@@ -34,6 +35,24 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    publishing {
+        singleVariant('release') {
+            withSourcesJar()
+        }
+    }
+}
+
+// Published as com.github.tetherto.wdk-core-kotlin:wdk-core-kotlin, the coordinates JitPack serves
+// the library under and the ones the plugin adds to an app.
+publishing {
+    publications {
+        release(MavenPublication) {
+            afterEvaluate {
+                from components.release
+            }
+        }
     }
 }
 
@@ -70,7 +89,8 @@ abstract class CopyLibcxx extends DefaultTask {
 // The oldest NDK whose libc++_shared.so is aligned for 16 KB pages.
 def minNdkMajor = 27
 
-// Any NDK from that one on will do: the newest one installed in the SDK is used.
+// Any NDK from that one on will do: the newest one installed in the SDK is used. The Android
+// Gradle plugin does not install an NDK for this by itself, so a machine without one is told.
 def newestNdk = androidComponents.sdkComponents.sdkDirectory.map { sdk ->
     def version = { File ndk -> ndk.name.tokenize('.').collect { it.isInteger() ? it as int : 0 } }
     def installed = (sdk.dir('ndk').asFile.listFiles() ?: []).findAll { it.directory }

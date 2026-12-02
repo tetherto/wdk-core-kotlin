@@ -1,0 +1,11 @@
+# How JitPack builds a tag or a commit of this repository. It serves what the build publishes to
+# the local Maven repository: the library and the plugin.
+jdk:
+  - openjdk17
+before_install:
+  # The library takes libc++_shared.so from the newest NDK of the Android SDK. JitPack's image
+  # comes with an older one (27.2 in December 2026); this adds the one the releases are tested
+  # with (r28c).
+  - yes | sdkmanager "ndk;28.2.13676358"
+install:
+  - ./gradlew publishToMavenLocal

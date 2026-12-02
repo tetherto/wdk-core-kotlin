@@ -1,6 +1,9 @@
 plugins {
     id 'groovy'
     id 'java-gradle-plugin'
+    // Published as com.github.tetherto.wdk-core-kotlin:plugin, with the marker that names it for
+    // the plugin id.
+    id 'maven-publish'
 }
 
 java {
