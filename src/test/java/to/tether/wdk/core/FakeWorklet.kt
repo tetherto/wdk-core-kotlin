@@ -1,5 +1,6 @@
 package to.tether.wdk.core
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -9,6 +10,7 @@ import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import to.holepunch.bare.rpc.CommandRouter
+import to.holepunch.bare.rpc.IncomingRequest
 import to.holepunch.bare.rpc.RemoteException
 import to.holepunch.bare.rpc.Reply
 import to.holepunch.bare.rpc.Rpc
@@ -18,7 +20,6 @@ import to.holepunch.bare.stow.host.FrameDecoder
 import to.holepunch.bare.stow.host.Ipc
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicInteger
 
 /** One end of a pipe in memory: what is written here arrives at [peer]. */
 private class End {
@@ -50,7 +51,7 @@ private class End {
  * answers and when it stops. The core reaches it as it reaches a real one: through an `Ipc` of
  * bare-stow-host-kotlin and a bare-rpc session over it. The fake is the other end of both.
  */
-class FakeWorklet(private val behaviour: Behaviour = Behaviour.Answers()) {
+class FakeWorklet private constructor(private val behaviour: Behaviour, holding: Set<ULong>) {
     /** What the fake does with the requests it receives. */
     sealed interface Behaviour {
         /** Answers each request with the JSON of [replies] for its command, or `{}`. */
@@ -72,32 +73,78 @@ class FakeWorklet(private val behaviour: Behaviour = Behaviour.Answers()) {
     /** A request the fake received. */
     data class Request(val command: ULong, val params: String)
 
+    private val scope = CoroutineScope(Dispatchers.Default)
+    private val host = End()
+    private val end = End()
+    private val lock = Any()
     private val received = CopyOnWriteArrayList<Request>()
-    private val started = AtomicInteger(0)
+    private val events = CopyOnWriteArrayList<String>()
+    private val held = holding.associateWith { CompletableDeferred<Unit>() }
+    private val stopRequested = CompletableDeferred<Unit>()
 
-    /** The requests received so far, by every worklet this fake started. */
+    /** The session of the fake, as the `start` of the generated code returns it. */
+    lateinit var session: WdkSession
+        private set
+
+    /** The requests received so far. */
     val requests: List<Request> get() = received.toList()
 
-    /** The number of worklets started so far. */
-    val starts: Int get() = started.get()
+    /** What the fake did so far, in order: "received 6", "answered 6". */
+    val log: List<String> get() = events.toList()
 
-    /** The number of starts that fail before the fake starts a worklet. */
-    @Volatile
-    var failingStarts = 0
+    /** Whether the fake was asked to stop, as `Ipc.terminate()` asks. */
+    val wasStopped: Boolean get() = stopRequested.isCompleted
 
-    /** Starts a worklet in memory. Give it to a `WdkCore`. */
-    val start: WdkWorkletStart = { register ->
-        if (failingStarts > 0) {
-            failingStarts--
-            throw IOException(START_FAILURE)
+    /** Waits until the fake is asked to stop. */
+    suspend fun stopped() = stopRequested.await()
+
+    /** Lets the held answers to [command] go, and answers it at once from now on. */
+    fun release(command: ULong) {
+        held.getValue(command).complete(Unit)
+    }
+
+    /**
+     * Ends the fake as a worklet that crashed: its pipe closes and it reports an exit code,
+     * without having been asked to stop.
+     */
+    fun crash(exitCode: Int) {
+        end.close()
+        session.ipc.exited(exitCode)
+    }
+
+    private suspend fun answer(request: IncomingRequest, writeUser: suspend (ByteArray) -> Unit): Reply {
+        val command = request.command
+        synchronized(lock) {
+            received += Request(command, String(request.data, Charsets.UTF_8))
+            events += "received $command"
         }
-        started.incrementAndGet()
+        held[command]?.await()
 
-        val scope = CoroutineScope(Dispatchers.Default)
-        val host = End()
-        val worklet = End()
-        host.peer = worklet
-        worklet.peer = host
+        return when (behaviour) {
+            is Behaviour.Answers -> {
+                events += "answered $command"
+                Reply.Data((behaviour.replies[command] ?: "{}").toByteArray(Charsets.UTF_8))
+            }
+            is Behaviour.Silent -> awaitCancellation()
+            is Behaviour.Rejects -> throw RemoteException(behaviour.message, behaviour.code, 0)
+            is Behaviour.SendsMalformedFrames -> {
+                writeUser(ByteArray(4))
+                awaitCancellation()
+            }
+        }
+    }
+
+    /** Stops as a worklet that was asked to: reports its exit code and closes its pipe. */
+    private fun stop() {
+        end.write(Frame.control("exit", mapOf("code" to EXIT_CODE_WHEN_STOPPED)))
+        end.close()
+        session.ipc.exited(EXIT_CODE_WHEN_STOPPED)
+        stopRequested.complete(Unit)
+    }
+
+    private suspend fun start(register: CommandRouter.() -> Unit) {
+        host.peer = end
+        end.peer = host
 
         val ipc = Ipc(host.data, { host.write(it) }, kill = { host.close() })
         val rpc = Rpc(
@@ -105,32 +152,12 @@ class FakeWorklet(private val behaviour: Behaviour = Behaviour.Answers()) {
             scope,
             CommandRouter().apply(register)
         )
+        session = WdkSession(rpc, ipc)
 
-        run(worklet, scope)
-
-        ipc.ready()
-        WdkSession(rpc, ipc)
-    }
-
-    /** Runs the worklet end: the bare-stow control frames, and a bare-rpc session for the rest. */
-    private fun run(end: End, scope: CoroutineScope) {
+        // The worklet end: the bare-stow control frames, and a bare-rpc session for the rest.
         val userData = Channel<ByteArray>(Channel.UNLIMITED)
         val writeUser: suspend (ByteArray) -> Unit = { end.write(Frame.encode(Frame.USER, it)) }
-
-        Rpc(Transport(userData.consumeAsFlow(), writeUser, {}), scope, onRequest = { request ->
-            received += Request(request.command, String(request.data, Charsets.UTF_8))
-
-            when (behaviour) {
-                is Behaviour.Answers ->
-                    Reply.Data((behaviour.replies[request.command] ?: "{}").toByteArray(Charsets.UTF_8))
-                is Behaviour.Silent -> awaitCancellation()
-                is Behaviour.Rejects -> throw RemoteException(behaviour.message, behaviour.code, 0)
-                is Behaviour.SendsMalformedFrames -> {
-                    writeUser(ByteArray(4))
-                    awaitCancellation()
-                }
-            }
-        })
+        Rpc(Transport(userData.consumeAsFlow(), writeUser, {}), scope, onRequest = { answer(it, writeUser) })
 
         scope.launch {
             val decoder = FrameDecoder()
@@ -141,20 +168,42 @@ class FakeWorklet(private val behaviour: Behaviour = Behaviour.Answers()) {
                     if (tag == Frame.USER) {
                         userData.trySend(payload)
                     } else if (JSONObject(String(payload, Charsets.UTF_8)).optString("type") == "terminate") {
-                        end.write(Frame.control("exit", mapOf("code" to EXIT_CODE_WHEN_STOPPED)))
-                        end.close()
+                        stop()
                     }
                 }
             }
             userData.close()
         }
+
+        ipc.ready()
     }
 
     companion object {
         /** The exit code the fake reports when it is asked to stop. */
         const val EXIT_CODE_WHEN_STOPPED = 0
 
-        /** The message of the error a failing start throws. */
-        const val START_FAILURE = "The worklet could not start"
+        /** Starts a fake worklet and waits until it is ready. */
+        suspend fun start(
+            behaviour: Behaviour = Behaviour.Answers(),
+            holding: Set<ULong> = emptySet(),
+            register: CommandRouter.() -> Unit
+        ): FakeWorklet = FakeWorklet(behaviour, holding).also { it.start(register) }
     }
+}
+
+/** The fake worklets a core started, in order. */
+class StartedWorklets {
+    private val started = CopyOnWriteArrayList<FakeWorklet>()
+
+    /** The number of worklets started so far. */
+    val count: Int get() = started.size
+
+    operator fun get(index: Int): FakeWorklet = started[index]
+
+    /** Starts a fake worklet, keeps it, and returns its session. */
+    suspend fun start(
+        behaviour: FakeWorklet.Behaviour = FakeWorklet.Behaviour.Answers(),
+        holding: Set<ULong> = emptySet(),
+        register: CommandRouter.() -> Unit
+    ): WdkSession = FakeWorklet.start(behaviour, holding, register).also { started += it }.session
 }

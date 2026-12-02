@@ -1,8 +1,8 @@
 package to.tether.wdk.core
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -16,61 +16,101 @@ import to.holepunch.bare.rpc.RemoteException
  * are supported: bare-rpc matches each answer to its request.
  *
  * The worklet starts with the first call made on the instance. If it cannot start, that call
- * throws and the next call tries again. An app that is done with the core calls [shutdown]:
- * nothing else stops the worklet of an instance that is no longer referenced.
+ * throws and the next call tries again.
+ *
+ * If the worklet dies or its session fails, the calls in flight and the wallet changes that wait
+ * for their turn throw [WdkError.WorkletStopped], and the next call starts a new worklet. A new
+ * worklet has no wallet: call [initializeWDK] again.
+ *
+ * An app that is done with the core calls [shutdown]: nothing else stops the worklet of an
+ * instance that is no longer referenced.
  *
  * @param start Starts a worklet and returns its session. It runs once per worklet: on the first
- *   call, and again on the first call after [shutdown].
+ *   call, and again on the first call after a worklet stopped. If it throws, that call throws
+ *   [WdkError.WorkletStopped] and the next call runs it again.
  */
-class WdkCore(private val start: WdkWorkletStart) {
-    /** The commands of the worklet, by their bare-rpc id. */
-    private enum class Command(val id: ULong) {
+class WdkCore(start: WdkWorkletStart) {
+    /**
+     * The commands of the worklet, by their bare-rpc id.
+     *
+     * @property changesWallet Whether the command changes the wallet the worklet holds. Such
+     *   commands are sent one after another; the others are sent as they come.
+     */
+    private enum class Command(val id: ULong, val changesWallet: Boolean = false) {
         WORKLET_START(1u),
-        DISPOSE(2u),
+        DISPOSE(2u, changesWallet = true),
         CALL_METHOD(3u),
         GENERATE_ENTROPY_AND_ENCRYPT(4u),
         GET_MNEMONIC_FROM_ENTROPY(5u),
-        INITIALIZE_WDK(6u),
+        INITIALIZE_WDK(6u, changesWallet = true),
         GET_SEED_AND_ENTROPY_FROM_MNEMONIC(7u),
-        REGISTER_WALLET(8u),
-        REGISTER_PROTOCOL(9u)
+        REGISTER_WALLET(8u, changesWallet = true),
+        REGISTER_PROTOCOL(9u, changesWallet = true),
+        RESET_WDK_WALLETS(10u, changesWallet = true)
     }
 
-    // Held while a worklet starts, so that calls that race on the first call get the same one.
-    private val sessionLock = Mutex()
-    private var session: WdkSession? = null
-
-    /** Returns the session of the worklet in use, starting a worklet if there is none. */
-    private suspend fun currentSession(): WdkSession = sessionLock.withLock {
-        session ?: try {
-            start {}
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // A failed start is not kept: the next call starts a new one.
-            throw WdkError.IpcError(e.message ?: e.toString())
-        }.also { session = it }
-    }
+    private val worklet = CurrentWorklet(start) {}
 
     // -- Core RPC call --
+
+    /**
+     * Sends a request to [starting], the worklet the call was made on, and returns the bytes of
+     * the answer.
+     * A failed start is not kept: the callers that were waiting for it receive its error, and
+     * the next call starts a new one.
+     */
+    private suspend fun request(command: Command, data: ByteArray, starting: Starting): ByteArray {
+        val session = try {
+            starting.await()
+        } catch (e: Exception) {
+            // A cancellation is the caller's own only if the caller is cancelled.
+            currentCoroutineContext().ensureActive()
+            worklet.forget(starting)
+            throw WdkError.WorkletStopped(e)
+        }
+
+        return try {
+            session.rpc.request(command.id, data)
+        } catch (e: RemoteException) {
+            throw rpcError(e)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            // Any other error is the one that ended the session. The worklet is forgotten here
+            // too, not only when the end of its session is noticed, so that the call made right
+            // after this one already gets a new worklet.
+            worklet.forget(starting)
+            throw WdkError.WorkletStopped(e)
+        }
+    }
+
+    /**
+     * Sends a request that changes the wallet, once the answers of the ones made before it on
+     * this instance have arrived. Two of them sent at the same time would be handled by the
+     * worklet at the same time, with a wallet in a state nobody knows.
+     * If the worklet stops while the request waits for its turn, it throws
+     * [WdkError.WorkletStopped] and is not sent to a new worklet.
+     */
+    private suspend fun requestInOrder(command: Command, data: ByteArray): ByteArray {
+        val queued = worklet.queue { starting -> request(command, data, starting) }
+
+        return try {
+            queued.await()
+        } catch (e: CancellationException) {
+            queued.cancel()
+            throw e
+        }
+    }
 
     /**
      * Sends a command to the worklet and awaits its answer.
      * Multiple concurrent calls are supported: each gets its own answer.
      */
     private suspend fun call(command: Command, params: JSONObject): JSONObject {
-        val session = currentSession()
+        val data = params.toString().toByteArray(Charsets.UTF_8)
 
-        val response = try {
-            session.rpc.request(command.id, params.toString().toByteArray(Charsets.UTF_8))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: RemoteException) {
-            throw rpcError(e)
-        } catch (e: Exception) {
-            // Any other error is the one that ended the session.
-            throw WdkError.IpcError(e.message ?: e.toString())
-        }
+        val response =
+            if (command.changesWallet) requestInOrder(command, data)
+            else request(command, data, worklet.current())
 
         return try {
             JSONObject(String(response, Charsets.UTF_8))
@@ -115,15 +155,14 @@ class WdkCore(private val start: WdkWorkletStart) {
     /**
      * Stops the worklet and waits for it to end.
      *
-     * The instance stays usable: the next call starts a new worklet, which has no wallet.
+     * The calls that wait for an answer throw [WdkError.WorkletStopped]. The instance stays
+     * usable: the next call starts a new worklet, which has no wallet.
      * To lock or switch a wallet, [dispose] is enough and keeps the worklet running.
      *
      * @return The exit code of the worklet, or null if none was running or it reported none.
      */
     @Suppress("unused")
-    suspend fun shutdown(): Int? = sessionLock.withLock {
-        session.also { session = null }?.ipc?.terminate()
-    }
+    suspend fun shutdown(): Int? = worklet.stop()
 
     @Suppress("unused")
     suspend fun generateEntropyAndEncrypt(wordCount: Int): EntropyResult {
@@ -242,6 +281,20 @@ class WdkCore(private val start: WdkWorkletStart) {
     @Suppress("unused")
     suspend fun registerProtocol(config: String) {
         call(Command.REGISTER_PROTOCOL, JSONObject().apply {
+            put("config", config)
+        })
+    }
+
+    /**
+     * Disposes the wallets of some networks and registers them again with a new configuration,
+     * on an already initialized WDK instance. The seed, the other wallets and the modules are
+     * kept.
+     *
+     * @param config WDK configuration JSON string, holding only the networks to reset.
+     */
+    @Suppress("unused")
+    suspend fun resetWallets(config: String) {
+        call(Command.RESET_WDK_WALLETS, JSONObject().apply {
             put("config", config)
         })
     }

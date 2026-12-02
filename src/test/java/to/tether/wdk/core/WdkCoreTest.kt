@@ -3,16 +3,20 @@ package to.tether.wdk.core
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import to.tether.wdk.core.FakeWorklet.Behaviour
 import to.tether.wdk.core.FakeWorklet.Request
+import java.io.IOException
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 class WdkCoreTest {
@@ -20,9 +24,30 @@ class WdkCoreTest {
         withTimeout(10.seconds) { block() }
     }
 
+    /** A core whose worklets are fakes with this behaviour, kept in [worklets]. */
+    private fun core(
+        worklets: StartedWorklets,
+        behaviour: Behaviour = Behaviour.Answers(),
+        holding: Set<ULong> = emptySet()
+    ) = WdkCore { register -> worklets.start(behaviour, holding, register) }
+
     /** Runs [call] and returns the error it throws. */
-    private inline fun <reified E : Throwable> CoroutineScope.failure(crossinline call: suspend () -> Unit): E =
-        assertThrows(E::class.java) { runBlocking(coroutineContext) { call() } }
+    private suspend inline fun <reified E : Throwable> failure(call: suspend () -> Unit): E {
+        try {
+            call()
+        } catch (e: Throwable) {
+            return e as? E ?: throw e
+        }
+        throw AssertionError("Expected ${E::class.simpleName}, but the call returned")
+    }
+
+    /** Waits until [condition] holds. */
+    private suspend fun eventually(condition: () -> Boolean) {
+        while (!condition()) delay(10.milliseconds)
+    }
+
+    /** Calls a method the fake answers with "pong". */
+    private suspend fun ping(core: WdkCore): Any = core.callMethod(methodName = "ping", network = "none")
 
     /** The value of a JSON document as maps and lists, which compare by content. */
     private fun plain(json: Any?): Any? = when (json) {
@@ -34,10 +59,11 @@ class WdkCoreTest {
     private fun assertJsonEquals(expected: String, actual: String) =
         assertEquals(plain(JSONObject(expected)), plain(JSONObject(actual)))
 
-    /** Asserts that the fake received one request, for [command] with [params]. */
-    private fun assertOneRequest(worklet: FakeWorklet, command: ULong, params: String) {
-        val requests = worklet.requests
+    /** Asserts that one worklet was started and received one request, for [command] with [params]. */
+    private fun assertOneRequest(worklets: StartedWorklets, command: ULong, params: String) {
+        val requests = worklets[0].requests
 
+        assertEquals(1, worklets.count)
         assertEquals(listOf(command), requests.map(Request::command))
         assertJsonEquals(params, requests.single().params)
     }
@@ -46,58 +72,58 @@ class WdkCoreTest {
 
     @Test
     fun workletStart_sendsItsCommand() = test {
-        val worklet = FakeWorklet()
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets)
 
         core.workletStart()
 
-        assertOneRequest(worklet, WORKLET_START, "{}")
+        assertOneRequest(worklets, WORKLET_START, "{}")
     }
 
     @Test
     fun generateEntropyAndEncrypt_returnsTheSecretsOfTheAnswer() = test {
-        val worklet = FakeWorklet(Behaviour.Answers(mapOf(GENERATE_ENTROPY_AND_ENCRYPT to SECRETS_REPLY)))
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(GENERATE_ENTROPY_AND_ENCRYPT to SECRETS_REPLY)))
 
         val result = core.generateEntropyAndEncrypt(wordCount = 12)
 
-        assertOneRequest(worklet, GENERATE_ENTROPY_AND_ENCRYPT, """{"wordCount":12}""")
+        assertOneRequest(worklets, GENERATE_ENTROPY_AND_ENCRYPT, """{"wordCount":12}""")
         assertEquals(EntropyResult("a2V5", "c2VlZA==", "ZW50cm9weQ=="), result)
     }
 
     @Test
     fun getMnemonicFromEntropy_returnsTheMnemonicOfTheAnswer() = test {
-        val worklet = FakeWorklet(Behaviour.Answers(mapOf(GET_MNEMONIC_FROM_ENTROPY to """{"mnemonic":"$MNEMONIC"}""")))
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(GET_MNEMONIC_FROM_ENTROPY to """{"mnemonic":"$MNEMONIC"}""")))
 
         val mnemonic = core.getMnemonicFromEntropy(encryptedEntropy = "ZW50cm9weQ==", encryptionKey = "a2V5")
 
         assertOneRequest(
-            worklet, GET_MNEMONIC_FROM_ENTROPY, """{"encryptedEntropy":"ZW50cm9weQ==","encryptionKey":"a2V5"}"""
+            worklets, GET_MNEMONIC_FROM_ENTROPY, """{"encryptedEntropy":"ZW50cm9weQ==","encryptionKey":"a2V5"}"""
         )
         assertEquals(MNEMONIC, mnemonic)
     }
 
     @Test
     fun getSeedAndEntropyFromMnemonic_returnsTheSecretsOfTheAnswer() = test {
-        val worklet = FakeWorklet(Behaviour.Answers(mapOf(GET_SEED_AND_ENTROPY_FROM_MNEMONIC to SECRETS_REPLY)))
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(GET_SEED_AND_ENTROPY_FROM_MNEMONIC to SECRETS_REPLY)))
 
         val result = core.getSeedAndEntropyFromMnemonic(MNEMONIC)
 
-        assertOneRequest(worklet, GET_SEED_AND_ENTROPY_FROM_MNEMONIC, """{"mnemonic":"$MNEMONIC"}""")
+        assertOneRequest(worklets, GET_SEED_AND_ENTROPY_FROM_MNEMONIC, """{"mnemonic":"$MNEMONIC"}""")
         assertEquals(SeedAndEntropyResult("a2V5", "c2VlZA==", "ZW50cm9weQ=="), result)
     }
 
     @Test
     fun initializeWDK_sendsTheKeyTheSeedAndTheConfig() = test {
-        val worklet = FakeWorklet()
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets)
 
         core.initializeWDK(encryptionKey = "a2V5", encryptedSeed = "c2VlZA==", config = CONFIG)
 
         assertOneRequest(
-            worklet,
+            worklets,
             INITIALIZE_WDK,
             JSONObject().put("encryptionKey", "a2V5").put("encryptedSeed", "c2VlZA==").put("config", CONFIG).toString()
         )
@@ -105,8 +131,8 @@ class WdkCoreTest {
 
     @Test
     fun callMethod_returnsTheResultParsedFromItsJsonText() = test {
-        val worklet = FakeWorklet(Behaviour.Answers(mapOf(CALL_METHOD to """{"result":"{\"hash\":\"0xabc\",\"fee\":21000}"}""")))
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(CALL_METHOD to """{"result":"{\"hash\":\"0xabc\",\"fee\":21000}"}""")))
 
         val result = core.callMethod(
             methodName = "sendTransaction",
@@ -117,7 +143,7 @@ class WdkCoreTest {
         )
 
         assertOneRequest(
-            worklet,
+            worklets,
             CALL_METHOD,
             JSONObject()
                 .put("methodName", "sendTransaction")
@@ -132,83 +158,93 @@ class WdkCoreTest {
 
     @Test
     fun callMethod_withoutArgsAndOptions_leavesThemOut() = test {
-        val worklet = FakeWorklet(Behaviour.Answers(mapOf(CALL_METHOD to PONG_REPLY)))
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(CALL_METHOD to PONG_REPLY)))
 
         val result = core.callMethod(methodName = "ping", network = "sepolia")
 
-        assertOneRequest(worklet, CALL_METHOD, """{"methodName":"ping","network":"sepolia","accountIndex":0}""")
+        assertOneRequest(worklets, CALL_METHOD, """{"methodName":"ping","network":"sepolia","accountIndex":0}""")
         assertEquals("pong", result)
     }
 
     @Test
     fun getAddress_returnsTheAddressOfTheAnswer() = test {
-        val worklet = FakeWorklet(Behaviour.Answers(mapOf(CALL_METHOD to """{"result":"\"$ADDRESS\""}""")))
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(CALL_METHOD to """{"result":"\"$ADDRESS\""}""")))
 
         val address = core.getAddress(network = "sepolia", accountIndex = 2)
 
-        assertOneRequest(worklet, CALL_METHOD, """{"methodName":"getAddress","network":"sepolia","accountIndex":2}""")
+        assertOneRequest(worklets, CALL_METHOD, """{"methodName":"getAddress","network":"sepolia","accountIndex":2}""")
         assertEquals(ADDRESS, address)
     }
 
     @Test
     fun getBalance_returnsTheBalanceOfTheAnswer() = test {
-        val worklet = FakeWorklet(Behaviour.Answers(mapOf(CALL_METHOD to """{"result":"\"1000000000000000000\""}""")))
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(CALL_METHOD to """{"result":"\"1000000000000000000\""}""")))
 
         val balance = core.getBalance(network = "sepolia")
 
-        assertOneRequest(worklet, CALL_METHOD, """{"methodName":"getBalance","network":"sepolia","accountIndex":0}""")
+        assertOneRequest(worklets, CALL_METHOD, """{"methodName":"getBalance","network":"sepolia","accountIndex":0}""")
         assertEquals("1000000000000000000", balance)
     }
 
     @Test
     fun registerWallet_returnsTheBlockchainsOfTheAnswer() = test {
-        val worklet = FakeWorklet(Behaviour.Answers(mapOf(REGISTER_WALLET to """{"blockchains":"[\"polygon\",\"bitcoin\"]"}""")))
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Answers(mapOf(REGISTER_WALLET to """{"blockchains":"[\"polygon\",\"bitcoin\"]"}""")))
 
         val blockchains = core.registerWallet(CONFIG)
 
-        assertOneRequest(worklet, REGISTER_WALLET, JSONObject().put("config", CONFIG).toString())
+        assertOneRequest(worklets, REGISTER_WALLET, JSONObject().put("config", CONFIG).toString())
         assertEquals(listOf("polygon", "bitcoin"), blockchains)
     }
 
     @Test
     fun registerProtocol_sendsTheConfig() = test {
-        val worklet = FakeWorklet()
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets)
 
         core.registerProtocol(CONFIG)
 
-        assertOneRequest(worklet, REGISTER_PROTOCOL, JSONObject().put("config", CONFIG).toString())
+        assertOneRequest(worklets, REGISTER_PROTOCOL, JSONObject().put("config", CONFIG).toString())
     }
 
     @Test
     fun dispose_withoutBlockchains_sendsNoList() = test {
-        val worklet = FakeWorklet()
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets)
 
         core.dispose()
 
-        assertOneRequest(worklet, DISPOSE, "{}")
+        assertOneRequest(worklets, DISPOSE, "{}")
     }
 
     @Test
     fun dispose_withBlockchains_sendsThem() = test {
-        val worklet = FakeWorklet()
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets)
 
         core.dispose(listOf("polygon", "bitcoin"))
 
-        assertOneRequest(worklet, DISPOSE, JSONObject().put("blockchains", JSONArray(listOf("polygon", "bitcoin"))).toString())
+        assertOneRequest(worklets, DISPOSE, JSONObject().put("blockchains", JSONArray(listOf("polygon", "bitcoin"))).toString())
+    }
+
+    @Test
+    fun resetWallets_sendsTheConfigWithTheResetCommand() = test {
+        val worklets = StartedWorklets()
+        val core = core(worklets)
+
+        core.resetWallets(CONFIG)
+
+        assertOneRequest(worklets, RESET_WDK_WALLETS, JSONObject().put("config", CONFIG).toString())
     }
 
     // -- Answers the core cannot use --
 
     @Test
     fun anAnswerWithoutItsFields_throwsInvalidResponse() = test {
-        val core = WdkCore(FakeWorklet().start)
+        val core = core(StartedWorklets())
 
         val error = failure<WdkError.InvalidResponse> { core.generateEntropyAndEncrypt(wordCount = 12) }
 
@@ -217,7 +253,7 @@ class WdkCoreTest {
 
     @Test
     fun anAnswerThatIsNotJson_throwsInvalidResponse() = test {
-        val core = WdkCore(FakeWorklet(Behaviour.Answers(mapOf(WORKLET_START to "not json"))).start)
+        val core = core(StartedWorklets(), Behaviour.Answers(mapOf(WORKLET_START to "not json")))
 
         val error = failure<WdkError.InvalidResponse> { core.workletStart() }
 
@@ -226,7 +262,7 @@ class WdkCoreTest {
 
     @Test
     fun aMethodResultThatIsNotAString_throwsInvalidResponse() = test {
-        val core = WdkCore(FakeWorklet(Behaviour.Answers(mapOf(CALL_METHOD to """{"result":7}"""))).start)
+        val core = core(StartedWorklets(), Behaviour.Answers(mapOf(CALL_METHOD to """{"result":7}""")))
 
         val error = failure<WdkError.InvalidResponse> { core.callMethod(methodName = "ping", network = "sepolia") }
 
@@ -238,7 +274,7 @@ class WdkCoreTest {
     @Test
     fun aStructuredRejection_throwsItsCodeAndMessage() = test {
         val rejection = """{"code":"WALLET_ERROR","name":"Error","message":"No wallet registered for blockchain: solana."}"""
-        val core = WdkCore(FakeWorklet(Behaviour.Rejects(rejection, code = "")).start)
+        val core = core(StartedWorklets(), Behaviour.Rejects(rejection, code = ""))
 
         val error = failure<WdkError.RpcError> { core.getAddress(network = "solana") }
 
@@ -248,7 +284,7 @@ class WdkCoreTest {
 
     @Test
     fun aRejectionWithoutStructure_keepsTheCodeAndTheTextOfTheRpcLayer() = test {
-        val core = WdkCore(FakeWorklet(Behaviour.Rejects("Unknown command 3", code = "UNKNOWN_COMMAND")).start)
+        val core = core(StartedWorklets(), Behaviour.Rejects("Unknown command 3", code = "UNKNOWN_COMMAND"))
 
         val error = failure<WdkError.RpcError> { core.getAddress(network = "sepolia") }
 
@@ -256,79 +292,220 @@ class WdkCoreTest {
         assertEquals("Unknown command 3", error.message)
     }
 
-    // -- Lifecycle --
+    // -- Start --
 
     @Test
     fun concurrentFirstCalls_startOneWorklet() = test {
-        val worklet = FakeWorklet()
-        val core = WdkCore(worklet.start)
+        val worklets = StartedWorklets()
+        val core = core(worklets)
 
         List(CONCURRENT_CALLS) { async { core.workletStart() } }.awaitAll()
 
-        assertEquals(1, worklet.starts)
-        assertEquals(List(CONCURRENT_CALLS) { WORKLET_START }, worklet.requests.map(Request::command))
+        assertEquals(1, worklets.count)
+        assertEquals(List(CONCURRENT_CALLS) { WORKLET_START }, worklets[0].requests.map(Request::command))
     }
 
     @Test
-    fun aFailedStart_throws_andTheNextCallStartsAgain() = test {
-        val worklet = FakeWorklet().apply { failingStarts = 1 }
-        val core = WdkCore(worklet.start)
+    fun aFailedStart_isThrown() = test {
+        val core = WdkCore { throw IOException(START_FAILURE) }
 
-        val error = failure<WdkError.IpcError> { core.workletStart() }
+        val error = failure<WdkError.WorkletStopped> { core.workletStart() }
+
+        assertEquals("IPC Error: $START_FAILURE", error.message)
+        assertNull(error.code)
+        assertNull(error.exitCode)
+    }
+
+    @Test
+    fun aFailedStart_isNotKept_andTheNextCallStartsAgain() = test {
+        val worklets = StartedWorklets()
+        var attempts = 0
+        val core = WdkCore { register ->
+            if (attempts++ == 0) throw IOException(START_FAILURE)
+            worklets.start(register = register)
+        }
+        failure<WdkError.WorkletStopped> { core.workletStart() }
+
         core.workletStart()
 
-        assertEquals("IPC Error: ${FakeWorklet.START_FAILURE}", error.message)
-        assertEquals(1, worklet.starts)
-        assertOneRequest(worklet, WORKLET_START, "{}")
+        assertEquals(2, attempts)
+        assertOneRequest(worklets, WORKLET_START, "{}")
     }
 
+    // -- A worklet that stops --
+
     @Test
-    fun aMalformedFrame_failsTheCallAndTheCallsAfterIt() = test {
-        val core = WdkCore(FakeWorklet(Behaviour.SendsMalformedFrames).start)
+    fun aSessionFailure_isThrown_andTheWorkletIsReplaced() = test {
+        // Arrange: a first worklet whose reply is a frame of length zero, which ends the
+        // session, and a second one that answers.
+        val worklets = StartedWorklets()
+        val core = WdkCore { register ->
+            worklets.start(if (worklets.count == 0) Behaviour.SendsMalformedFrames else PONG, register = register)
+        }
 
-        val first = failure<WdkError.IpcError> { core.workletStart() }
-        val second = failure<WdkError.IpcError> { core.workletStart() }
+        // Act: the first call is in flight when the session ends, the second is made afterwards.
+        val first = failure<WdkError.WorkletStopped> { core.workletStart() }
+        val reply = ping(core)
+        worklets[0].stopped()
 
+        // Assert: the worklet whose session failed was still running, so it is stopped.
         // The text is the one bare-rpc-kotlin fails the session with for a frame without a type.
         assertEquals("IPC Error: uint needs 1 byte, 0 remain", first.message)
-        assertEquals("IPC Error: uint needs 1 byte, 0 remain", second.message)
+        assertNull(first.code)
+        assertEquals("pong", reply)
+        assertEquals(2, worklets.count)
+        assertTrue(worklets[0].wasStopped)
     }
 
     @Test
-    fun shutdown_returnsTheExitCode_andTheNextCallStartsANewWorklet() = test {
-        val worklet = FakeWorklet()
-        val core = WdkCore(worklet.start)
-        core.workletStart()
+    fun aCrashWithACallInFlight_throws_andTheNextCallGetsANewWorklet() = test {
+        // Arrange: a first worklet that answers nothing, and a second one that answers.
+        val worklets = StartedWorklets()
+        val core = WdkCore { register ->
+            worklets.start(if (worklets.count == 0) Behaviour.Silent else PONG, register = register)
+        }
 
+        // Act: the worklet crashes while a call waits for its answer.
+        val pending = async { failure<WdkError.WorkletStopped> { core.workletStart() } }
+        eventually { worklets.count == 1 && worklets[0].requests.size == 1 }
+        worklets[0].crash(exitCode = 1)
+        val first = pending.await()
+        val reply = ping(core)
+
+        // Assert
+        assertEquals("WORKER_EXITED", first.code)
+        assertEquals(1, first.exitCode)
+        assertEquals("IPC Error: Worker exited with code 1", first.message)
+        assertEquals("pong", reply)
+        assertEquals(2, worklets.count)
+    }
+
+    @Test
+    fun aCrashWhileIdle_aNewWorkletAnswersWithinTwoCalls() = test {
+        // Arrange: a core with a worklet that already answered a call.
+        val worklets = StartedWorklets()
+        val core = core(worklets, PONG)
+        val firstReply = ping(core)
+
+        // Act: a call made in the instant the worklet goes may still reach it and fail; the one
+        // after it must not.
+        worklets[0].crash(exitCode = 1)
+        runCatching { ping(core) }
+        val reply = ping(core)
+
+        // Assert
+        assertEquals("pong", firstReply)
+        assertEquals("pong", reply)
+        assertEquals(2, worklets.count)
+    }
+
+    // -- Shutdown --
+
+    @Test
+    fun shutdown_stopsTheWorklet_andTheNextCallGetsANewOne() = test {
+        // Arrange: a core with a running worklet.
+        val worklets = StartedWorklets()
+        val core = core(worklets, PONG)
+        ping(core)
+
+        // Act
         val exitCode = core.shutdown()
-        core.workletStart()
+        val stoppedBeforeNextCall = worklets[0].wasStopped
+        val reply = ping(core)
 
+        // Assert
         assertEquals(FakeWorklet.EXIT_CODE_WHEN_STOPPED, exitCode)
-        assertEquals(2, worklet.starts)
+        assertTrue(stoppedBeforeNextCall)
+        assertEquals("pong", reply)
+        assertEquals(2, worklets.count)
     }
 
     @Test
-    fun shutdown_withoutAWorklet_returnsNull() = test {
-        val worklet = FakeWorklet()
-        val core = WdkCore(worklet.start)
+    fun shutdown_withoutAWorklet_returnsNull_andStartsNone() = test {
+        val worklets = StartedWorklets()
+        val core = core(worklets)
 
         val exitCode = core.shutdown()
 
         assertNull(exitCode)
-        assertEquals(0, worklet.starts)
+        assertEquals(0, worklets.count)
     }
 
     @Test
-    fun shutdown_afterAMalformedFrame_letsTheNextCallStartANewWorklet() = test {
-        val worklets = listOf(FakeWorklet(Behaviour.SendsMalformedFrames), FakeWorklet())
-        var started = 0
-        val core = WdkCore { register -> worklets[started++].start(register) }
-        failure<WdkError.IpcError> { core.workletStart() }
+    fun shutdown_makesTheCallInFlightThrow() = test {
+        // Arrange: a worklet that answers nothing, with a call waiting for its answer.
+        val worklets = StartedWorklets()
+        val core = core(worklets, Behaviour.Silent)
+        val pending = async { failure<WdkError.WorkletStopped> { core.workletStart() } }
+        eventually { worklets.count == 1 && worklets[0].requests.size == 1 }
 
-        core.shutdown()
-        core.workletStart()
+        // Act
+        val exitCode = core.shutdown()
+        val error = pending.await()
 
-        assertEquals(listOf(Request(WORKLET_START, "{}")), worklets[1].requests)
+        // Assert
+        assertEquals(FakeWorklet.EXIT_CODE_WHEN_STOPPED, exitCode)
+        assertEquals("IPC Error: Connection closed", error.message)
+    }
+
+    // -- Wallet changes --
+
+    @Test
+    fun walletChanges_areSentOneAfterAnother_andOtherCallsAreNotHeldBack() = test {
+        // Arrange: a worklet that holds its answer to initializeWDK.
+        val worklets = StartedWorklets()
+        val core = core(worklets, PONG, holding = setOf(INITIALIZE_WDK))
+
+        // Act: dispose is called while initializeWDK waits for its answer, and so is a read call.
+        val initialize = async { core.initializeWDK(encryptionKey = "key", encryptedSeed = "seed", config = "{}") }
+        eventually { worklets.count == 1 && worklets[0].requests.size == 1 }
+        val dispose = async { core.dispose() }
+        val reply = ping(core)
+        // Long enough for dispose to reach the worklet if it were not held back.
+        delay(200.milliseconds)
+        val whileHeld = worklets[0].log
+        worklets[0].release(INITIALIZE_WDK)
+        initialize.await()
+        dispose.await()
+
+        // Assert
+        assertEquals("pong", reply)
+        assertEquals(listOf("received 6", "received 3", "answered 3"), whileHeld)
+        assertEquals(
+            listOf("received 6", "received 3", "answered 3", "answered 6", "received 2", "answered 2"),
+            worklets[0].log
+        )
+    }
+
+    @Test
+    fun whenTheWorkletStops_theWalletChangesThatWait_throw_andReachNoNewWorklet() = test {
+        // Arrange: a worklet that holds its answer to initializeWDK, and a dispose that waits
+        // behind it.
+        val worklets = StartedWorklets()
+        val core = core(worklets, holding = setOf(INITIALIZE_WDK))
+        val initialize = async {
+            failure<WdkError.WorkletStopped> {
+                core.initializeWDK(encryptionKey = "key", encryptedSeed = "seed", config = "{}")
+            }
+        }
+        eventually { worklets.count == 1 && worklets[0].requests.size == 1 }
+        val dispose = async { failure<WdkError.WorkletStopped> { core.dispose() } }
+        // Long enough for dispose to be queued.
+        delay(200.milliseconds)
+
+        // Act
+        worklets[0].crash(exitCode = 1)
+        val initializeError = initialize.await()
+        val disposeError = dispose.await()
+
+        // Assert
+        assertEquals("WORKER_EXITED", initializeError.code)
+        assertEquals(1, initializeError.exitCode)
+        assertEquals("WORKER_EXITED", disposeError.code)
+        assertEquals(1, disposeError.exitCode)
+        assertEquals(1, worklets.count)
+        assertEquals(listOf("received 6"), worklets[0].log)
+        assertFalse(worklets[0].wasStopped)
     }
 
     private companion object {
@@ -342,6 +519,7 @@ class WdkCoreTest {
         const val GET_SEED_AND_ENTROPY_FROM_MNEMONIC: ULong = 7u
         const val REGISTER_WALLET: ULong = 8u
         const val REGISTER_PROTOCOL: ULong = 9u
+        const val RESET_WDK_WALLETS: ULong = 10u
 
         const val CONCURRENT_CALLS = 8
 
@@ -353,5 +531,11 @@ class WdkCoreTest {
 
         /** The answer to a method that returns the string "pong": its result is JSON text. */
         const val PONG_REPLY = """{"result":"\"pong\""}"""
+
+        /** A worklet that answers methods with "pong" and every other command with `{}`. */
+        val PONG = Behaviour.Answers(mapOf(CALL_METHOD to PONG_REPLY))
+
+        /** The message of the error a failing start throws. */
+        const val START_FAILURE = "The worklet could not start"
     }
 }
