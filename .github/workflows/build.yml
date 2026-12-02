@@ -1,0 +1,27 @@
+name: build
+
+on:
+  push:
+    # The branch of phase 3b is listed so that the checks run before its pull request is open.
+    branches: [main, feat/bare-stow-core]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wrapper:
+    name: Gradle wrapper
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # gradle-wrapper.jar is a binary that a review cannot read. This compares it with the
+      # checksums Gradle publishes for its releases.
+      - uses: gradle/actions/wrapper-validation@v6
