@@ -16,7 +16,7 @@ You apply the plugin and write `wdk.config.js`. The plugin adds the library, [Ba
 
 ## Requirements
 
-- Android `minSdk` 29 and `compileSdk` 36. The Holepunch libraries the worklet runs on require both.
+- Android `minSdk` 29 and `compileSdk` 36. The Holepunch libraries the worklet runs on require both. The tests run on emulators with Android 10 (API 29), 15, 16 and 17.
 - Android Gradle Plugin 8.12 or newer. Run with 8.12.0 (Gradle 8.14.3, with the Kotlin Gradle plugin) and with 9.3.0 (Gradle 9.8.1, built-in Kotlin).
 - Kotlin 2.4.20 is what ran. The libraries are compiled with Kotlin 2.4, which a compiler older than 2.3 cannot read.
 - JDK 17 or newer for Gradle. The app builds ran on 21.
@@ -249,11 +249,7 @@ A `WdkError.WorkletStopped` carries `message`, and where bare-stow reports them 
 - **QuickJS is slower on the seed calls:** `generateEntropyAndEncrypt` and `getSeedAndEntropyFromMnemonic` took about 1.5 s against 0.2 s on V8. Every other call was within a few milliseconds, and the results were the same in every test.
 - **No 32-bit ABIs.** The build refuses `armeabi-v7a` and `x86`: the bundler writes two native addons without content for 32-bit ARM.
 - **The wallet packages are not pinned**, see [Options](#options). Two builds of the same commit on different days can ship different wallet code.
-- **JitPack needs the `resolutionStrategy` block** of [step 1](#1-add-jitpack-and-the-plugin): it serves the plugin under the coordinates of this repository, not under the plugin id.
-- **Module events have not been run against a real module.** `callModule` and `moduleEvents` are tested against a stand-in worklet. A collector receives the events sent while it collects.
 - **A worklet that fails while loading ends the app.** A damaged bundle aborts the process before Kotlin can catch anything. Errors in a running worklet do not.
-- **Spark:** `getAddress` on Android is an open issue ([#11](https://github.com/tetherto/wdk-core-kotlin/issues/11)) and has not been tried on this release.
-- **Not run yet:** a physical device, Android below 16 (API 36), an `x86_64` device or emulator, a release build with code shrinking, a consumer on Kotlin 2.3, Android Studio started outside a terminal, an app that already ships `libc++_shared.so`.
 
 ## Running the tests
 
