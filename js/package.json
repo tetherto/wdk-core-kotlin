@@ -1,22 +1,19 @@
 {
-  "name": "wdk-kotlin-core-worklet",
+  "name": "wdk-core-kotlin-worklet",
   "private": true,
+  "description": "Pinned JavaScript toolchain that generates the WDK worklet for WdkCore",
+  "engines": {
+    "node": "^22.21.0 || >=24.9.0"
+  },
   "dependencies": {
-    "@tetherto/pear-wrk-wdk": "1.0.0-beta.17",
-    "@tetherto/wdk": "^1.0.0-beta.9",
-    "@tetherto/wdk-wallet-btc": "^1.0.0-beta.11",
-    "@tetherto/wdk-wallet-evm": "^1.0.0-beta.4",
-    "@tetherto/wdk-wallet-evm-erc-4337": "^1.0.0-beta.3",
-    "@tetherto/wdk-wallet-solana": "^1.0.0-beta.3"
+    "@tetherto/pear-wrk-wdk": "git+https://github.com/claudiovb/pear-wrk-wdk.git#fd16558d53c24925b51e5756bc3ee443fff15f81",
+    "bare-stow-runtime": "0.1.2",
+    "bare-wdk-runtime": "3.0.2"
   },
   "devDependencies": {
-    "@tetherto/wdk-worklet-bundler": "1.0.0-beta.17"
+    "@tetherto/wdk-worklet-bundler": "git+https://github.com/claudiovb/wdk-worklet-bundler.git#f91bdb9f4073ae550a6e4b1f8b4a5aba33e1e0a2"
   },
   "overrides": {
-    "bare-node-runtime": "1.5.0"
-  },
-  "scripts": {
-    "generate": "wdk-worklet-bundler generate --install --verbose",
-    "clean": "wdk-worklet-bundler clean -y"
+    "bare-node-runtime": "npm:bare-wdk-runtime@3.0.2"
   }
 }

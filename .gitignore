@@ -43,3 +43,6 @@ js/android-addons/
 *.keystore
 *.p12
 google-services.json
+
+# The work folder of the Gradle plugin
+.wdk/

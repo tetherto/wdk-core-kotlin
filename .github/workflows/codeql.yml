@@ -16,8 +16,8 @@ name: "CodeQL"
 #    enabled, this workflow's results upload conflicts with it. That toggle needs repo
 #    admin — see the tracking issue.
 #
-# No repository secrets are required: BareKit is fetched from its PUBLIC GitHub release
-# using the workflow's built-in GITHUB_TOKEN.
+# No repository secrets are required: the build takes its dependencies from public
+# Maven repositories.
 # --------------------------------------------------------------------------------------
 
 on:
@@ -61,57 +61,9 @@ jobs:
         if: matrix.language == 'java-kotlin'
         uses: android-actions/setup-android@v4   # v3 still installs the removed 'tools' package and fails
 
-      - name: Install Android platform / build-tools
+      - name: Install Android platform
         if: matrix.language == 'java-kotlin'
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      # BareKit ships as a single PUBLIC release asset (prebuilds.zip, all platforms).
-      # To COMPILE the Kotlin we only need its classes.jar so that the imports
-      # `to.holepunch.bare.kit.{IPC,Worklet}` in WdkCore.kt resolve — the native .so
-      # libraries are runtime-only and are not needed for compilation/extraction.
-      # We use the NEWEST 2.x release, never `latest`: bare-kit 3.x publishes no prebuilds.zip
-      # (Android 3.x arrives through bare-stow, roadmap tetherto/wdk-worklet-bundler#84 phase 3b).
-      # Same rule as fetchBareKit in build.gradle.
-      - name: Resolve newest BareKit 2.x release
-        if: matrix.language == 'java-kotlin'
-        id: barekit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # `gh release list` is newest-first, so the first v2.x.y tag is the newest 2.x release.
-          TAG=$(gh release list --repo holepunchto/bare-kit --limit 100 --json tagName \
-            --jq '[.[].tagName | select(test("^v2\\.[0-9]+\\.[0-9]+$"))] | first')
-          test -n "$TAG" || { echo "No BareKit 2.x release found"; exit 1; }
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Newest BareKit 2.x release: $TAG"
-
-      # Cache the tiny extracted classes.jar keyed on the release tag, so the ~370MB
-      # prebuilds.zip is downloaded only when BareKit publishes a new release.
-      - name: Cache BareKit classes.jar
-        if: matrix.language == 'java-kotlin'
-        id: barekit-cache
-        uses: actions/cache@v4
-        with:
-          path: libs/bare-kit
-          key: barekit-classesjar-${{ steps.barekit.outputs.tag }}
-
-      - name: Fetch BareKit classes.jar
-        if: matrix.language == 'java-kotlin' && steps.barekit-cache.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.barekit.outputs.tag }}
-        run: |
-          set -euo pipefail
-          # prebuilds.zip is one monolithic ~370MB asset (every platform). We download it
-          # once per release tag and extract only android/bare-kit/classes.jar; the result
-          # is cached (previous step) so this rarely re-runs.
-          gh release download "$TAG" --repo holepunchto/bare-kit \
-            --pattern prebuilds.zip --output prebuilds.zip
-          mkdir -p libs/bare-kit
-          unzip -o -j prebuilds.zip "android/bare-kit/classes.jar" -d libs/bare-kit
-          rm -f prebuilds.zip
-          test -f libs/bare-kit/classes.jar
+        run: sdkmanager "platforms;android-36"
 
       # ---------- CodeQL ----------
       - name: Initialize CodeQL
@@ -122,13 +74,10 @@ jobs:
 
       # Manual build: compile ONLY the Kotlin so CodeQL's Kotlin extractor observes the
       # compiler. --no-daemon keeps the compile in a fresh JVM the CodeQL tracer can
-      # instrument. We skip the JS worklet-bundle tasks — they need Node, an npm install, the
-      # bundler and the ~400 MB BareKit prebuild, and are irrelevant to Kotlin analysis.
+      # instrument. The library build runs no JavaScript: the worklet is generated in the app.
       - name: Build Kotlin (manual)
         if: matrix.language == 'java-kotlin'
-        run: |
-          ./gradlew --no-daemon compileDebugKotlin \
-            -x npmInstall -x generateBundle -x copyAddons -x copyBundle
+        run: ./gradlew --no-daemon compileDebugKotlin
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3

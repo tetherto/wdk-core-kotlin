@@ -1,267 +1,243 @@
 package to.tether.wdk.core
 
-import android.content.Context
-import android.os.Handler
-import android.os.HandlerThread
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
-import to.holepunch.bare.kit.IPC
-import to.holepunch.bare.kit.Worklet
-import java.io.Closeable
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONTokener
+import to.holepunch.bare.rpc.RemoteException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
-class WdkCore internal constructor(
-    private val context: Context,
-    /** Name of the worklet bundle in the app's assets; tests point it at a fixture bundle. */
-    private val bundleAssetName: String
-) : Closeable {
-    constructor(context: Context) : this(context, BUNDLE_ASSET_NAME)
+/**
+ * Kotlin client for WDK operations.
+ *
+ * Sends each call to the worklet as a bare-rpc command and returns its answer. Concurrent calls
+ * are supported: bare-rpc matches each answer to its request.
+ *
+ * The worklet starts with the first call made on the instance. If it cannot start, that call
+ * throws and the next call tries again.
+ *
+ * If the worklet dies or its session fails, the calls in flight and the wallet changes that wait
+ * for their turn throw [WdkError.WorkletStopped], and the next call starts a new worklet. A new
+ * worklet has no wallet: call [initializeWDK] again.
+ *
+ * An app that is done with the core calls [shutdown]: nothing else stops the worklet of an
+ * instance that is no longer referenced.
+ *
+ * @param start Starts a worklet and returns its session. It runs once per worklet: on the first
+ *   call, and again on the first call after a worklet stopped. If it throws, that call throws
+ *   [WdkError.WorkletStopped] and the next call runs it again.
+ */
+class WdkCore(start: WdkWorkletStart) {
+    /**
+     * The commands of the worklet, by their bare-rpc id.
+     *
+     * @property changesWallet Whether the command changes the wallet the worklet holds. Such
+     *   commands are sent one after another; the others are sent as they come.
+     */
+    private enum class Command(val id: ULong, val changesWallet: Boolean = false) {
+        WORKLET_START(1u),
+        DISPOSE(2u, changesWallet = true),
+        CALL_METHOD(3u),
+        GENERATE_ENTROPY_AND_ENCRYPT(4u),
+        GET_MNEMONIC_FROM_ENTROPY(5u),
+        INITIALIZE_WDK(6u, changesWallet = true),
+        GET_SEED_AND_ENTROPY_FROM_MNEMONIC(7u),
+        REGISTER_WALLET(8u, changesWallet = true),
+        REGISTER_PROTOCOL(9u, changesWallet = true),
+        RESET_WDK_WALLETS(10u, changesWallet = true),
+        CALL_MODULE(11u),
 
-    private val worklet = Worklet(null)
-    private var ipc: IPC? = null
-    private val requestId = AtomicInteger(0)
-    private var isWorkletStarted = false
-    private val closed = AtomicBoolean(false)
+        /** Sent by the worklet, as an event. */
+        MODULE_EVENT(12u)
+    }
 
-    private var ipcThread: HandlerThread? = null
-    private var ipcHandler: Handler? = null
+    private val events = MutableSharedFlow<WdkModuleEvent>(
+        extraBufferCapacity = MODULE_EVENT_BUFFER_SIZE,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
 
-    // ID-based multiplexing: each in-flight request has a CompletableDeferred keyed by its JSON-RPC id.
-    // The reader coroutine resolves the correct deferred when a response arrives.
-    private val pendingRequests = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
+    private val worklet = CurrentWorklet(start) {
+        onEvent(Command.MODULE_EVENT.id) { event ->
+            // An event the core cannot read is dropped: an error thrown here would end the
+            // session.
+            moduleEvent(event.data)?.let { events.emit(it) }
+        }
+    }
 
-    private var readerJob: Job? = null
-    // Set when the reader loop ends, with the error that ended it. No response can arrive after
-    // that, so call() refuses new requests with the same error instead of waiting forever.
-    @Volatile private var readerError: WdkError? = null
-    private val readerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    // -- Core RPC call --
 
-    // Only protects IPC writes — reads are dispatched by the single reader coroutine
-    private val writeMutex = Mutex()
-
-    private val incomingData = LinkedBlockingQueue<ByteArray>()
-
-    private suspend fun ensureWorkletStarted() {
-        if (isWorkletStarted) return
-
-        val thread = HandlerThread("WdkIPC").apply { start() }
-        ipcThread = thread
-        ipcHandler = Handler(thread.looper)
-
-        withContext(Dispatchers.IO) {
-            val inputStream = context.assets.open(bundleAssetName)
-            worklet.start("/$bundleAssetName", inputStream, null)
+    /**
+     * Sends a request to [starting], the worklet the call was made on, and returns the bytes of
+     * the answer.
+     * A failed start is not kept: the callers that were waiting for it receive its error, and
+     * the next call starts a new one.
+     * The deadline counts from the moment the request is sent: the start of the worklet has its
+     * own.
+     */
+    private suspend fun request(command: Command, data: ByteArray, timeout: Duration?, starting: Starting): ByteArray {
+        val session = try {
+            starting.await()
+        } catch (e: Exception) {
+            // A cancellation is the caller's own only if the caller is cancelled.
+            currentCoroutineContext().ensureActive()
+            worklet.forget(starting)
+            throw WdkError.WorkletStopped(e)
         }
 
-        delay(500)
-
-        val latch = CountDownLatch(1)
-        ipcHandler!!.post {
-            ipc = IPC(worklet)
-            startReading()
-            latch.countDown()
+        val answer = try {
+            // A deadline that passes cancels the request as any cancellation does, and bare-rpc
+            // tells the worklet to stop handling it. A deadline that is zero or negative has
+            // already passed: the call times out at once.
+            if (timeout == null) session.rpc.request(command.id, data)
+            else withTimeoutOrNull(timeout) { session.rpc.request(command.id, data) }
+        } catch (e: RemoteException) {
+            throw workletError(e)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            // Any other error is the one that ended the session. The worklet is forgotten here
+            // too, not only when the end of its session is noticed, so that the call made right
+            // after this one already gets a new worklet.
+            worklet.forget(starting)
+            throw WdkError.WorkletStopped(e)
         }
-        withContext(Dispatchers.IO) {
-            latch.await()
-        }
 
-        isWorkletStarted = true
-        startReaderLoop()
+        // Only this request ended: the worklet keeps running.
+        return answer ?: throw WdkError.Timeout()
     }
 
     /**
-     * ALooper-based continuous reading that feeds raw chunks into [incomingData].
-     * Must be called on the IPC handler thread.
+     * Sends a request that changes the wallet, once the answers of the ones made before it on
+     * this instance have arrived. Two of them sent at the same time would be handled by the
+     * worklet at the same time, with a wallet in a state nobody knows.
+     * If the worklet stops while the request waits for its turn, it throws
+     * [WdkError.WorkletStopped] and is not sent to a new worklet.
      */
-    private fun startReading() {
-        if (closed.get()) return
-        val ipc = this.ipc ?: return
-        ipc.read { data, _ ->
-            if (data != null && !closed.get()) {
-                val bytes = ByteArray(data.remaining())
-                data.get(bytes)
-                incomingData.put(bytes)
-                startReading()
-            }
-        }
-    }
+    private suspend fun requestInOrder(command: Command, data: ByteArray): ByteArray {
+        val queued = worklet.queue { starting -> request(command, data, timeout = null, starting) }
 
-    // -- Reader loop (single coroutine that owns all read-side state) --
-
-    private fun startReaderLoop() {
-        readerError = null
-        readerJob = readerScope.launch {
-            var readBuffer = ByteArray(0)
-            var failure: WdkError = WdkError.IpcError("Connection closed")
-            try {
-                while (isActive && !closed.get()) {
-                    readBuffer = accumulate(readBuffer, 4)
-
-                    val length = ByteBuffer.wrap(readBuffer, 0, 4)
-                        .order(ByteOrder.BIG_ENDIAN).int
-
-                    if (length !in 1..9_999_999) {
-                        failure = WdkError.IpcError("Invalid message length: $length")
-                        break
-                    }
-
-                    val frameEnd = 4 + length
-                    readBuffer = accumulate(readBuffer, frameEnd)
-
-                    val messageBytes = readBuffer.copyOfRange(4, frameEnd)
-                    readBuffer = readBuffer.copyOfRange(frameEnd, readBuffer.size)
-
-                    try {
-                        val response = JSONObject(String(messageBytes, Charsets.UTF_8))
-                        val id = response.optInt("id", -1)
-                        if (id > 0) {
-                            pendingRequests.remove(id)?.complete(response)
-                        }
-                    } catch (_: Exception) { }
-                }
-            } catch (_: CancellationException) {
-            } finally {
-                readerFailed(failure)
-            }
-        }
-    }
-
-    /** Block until [readBuffer] has at least [needed] bytes, polling [incomingData]. */
-    private suspend fun accumulate(buffer: ByteArray, needed: Int): ByteArray {
-        var buf = buffer
-        while (buf.size < needed) {
-            if (closed.get()) throw CancellationException("closed")
-            val chunk = withContext(Dispatchers.IO) {
-                var data: ByteArray? = null
-                while (data == null && !closed.get()) {
-                    data = incomingData.poll(100, TimeUnit.MILLISECONDS)
-                }
-                data ?: throw CancellationException("closed")
-            }
-            buf += chunk
-        }
-        return buf
-    }
-
-    /** Records [error] as the end of the reader loop and rejects every in-flight request with it. */
-    private fun readerFailed(error: WdkError) {
-        readerError = error
-        rejectAllPending(error)
-    }
-
-    private fun rejectAllPending(error: WdkError) {
-        val iter = pendingRequests.entries.iterator()
-        while (iter.hasNext()) {
-            val entry = iter.next()
-            iter.remove()
-            entry.value.completeExceptionally(error)
-        }
-    }
-
-    // -- Framing: write --
-
-    private suspend fun writeFramed(data: ByteArray) {
-        val ipc = this.ipc ?: throw WdkError.IpcError("IPC not initialized")
-        val handler = this.ipcHandler ?: throw WdkError.IpcError("IPC not initialized")
-
-        val frame = ByteBuffer.allocate(4 + data.size)
-            .order(ByteOrder.BIG_ENDIAN)
-            .putInt(data.size)
-            .put(data)
-        frame.flip()
-
-        writeMutex.withLock {
-            val latch = CountDownLatch(1)
-            handler.post {
-                ipc.write(frame)
-                latch.countDown()
-            }
-            withContext(Dispatchers.IO) {
-                latch.await()
-            }
-        }
-    }
-
-    // -- JSON-RPC with ID-based multiplexing --
-
-    @Suppress("SpellCheckingInspection")
-    private suspend fun call(method: String, params: JSONObject): JSONObject {
-        ensureWorkletStarted()
-
-        val id = requestId.incrementAndGet()
-
-        val request = JSONObject().apply {
-            put("jsonrpc", "2.0")
-            put("id", id)
-            put("method", method)
-            put("params", params)
-        }
-
-        val requestData = request.toString().toByteArray(Charsets.UTF_8)
-
-        val deferred = CompletableDeferred<JSONObject>()
-        pendingRequests[id] = deferred
-        // Registered first, then checked: a reader that ends in between sweeps this entry; one
-        // that ended before leaves nothing to answer, so refuse without sending.
-        readerError?.let { error ->
-            pendingRequests.remove(id)
-            throw error
-        }
-
-        try {
-            writeFramed(requestData)
-        } catch (e: Exception) {
-            pendingRequests.remove(id)
+        return try {
+            queued.await()
+        } catch (e: CancellationException) {
+            queued.cancel()
             throw e
         }
+    }
 
-        val response = deferred.await()
+    /**
+     * Sends a command to the worklet and awaits its answer.
+     * Multiple concurrent calls are supported: each gets its own answer.
+     *
+     * @param timeout The time to wait for the answer of a command that does not change the
+     *   wallet. Null waits without a deadline.
+     */
+    private suspend fun call(command: Command, params: JSONObject, timeout: Duration? = null): JSONObject {
+        val data = params.toString().toByteArray(Charsets.UTF_8)
 
-        if (response.has("error")) {
-            val error = response.getJSONObject("error")
-            val errorMessage = error.optString("message", "Unknown error")
-            val errorCode = error.optString("code", "UNKNOWN")
-            throw WdkError.RpcError(code = errorCode, message = errorMessage)
-        }
+        val response =
+            if (command.changesWallet) requestInOrder(command, data)
+            else request(command, data, timeout, worklet.current())
 
-        if (!response.has("result")) {
+        return try {
+            JSONObject(String(response, Charsets.UTF_8))
+        } catch (_: JSONException) {
             throw WdkError.InvalidResponse("Missing result in response")
         }
+    }
 
-        return response.getJSONObject("result")
+    /**
+     * Converts the error the worklet rejected a request with. Its message is the JSON of a
+     * structured error. A rejection of the RPC layer itself, for example of an unknown command,
+     * keeps the code and the text of that layer.
+     */
+    private fun workletError(error: RemoteException): WdkError.Worklet {
+        val text = error.message.orEmpty()
+        val structured = try { JSONObject(text) } catch (_: JSONException) { null }
+        val code = structured?.opt("code") as? String
+        val name = structured?.opt("name") as? String
+        val message = structured?.opt("message") as? String
+        if (structured == null || code == null || name == null || message == null) {
+            return WdkError.Worklet(WdkError.Code(error.code), DEFAULT_ERROR_NAME, text)
+        }
+
+        val properties = structured.optJSONObject("details") ?: JSONObject()
+        val details = properties.keys().asSequence().mapNotNull { key ->
+            when (val value = properties.get(key)) {
+                is String -> key to WdkError.Detail.Text(value)
+                is Boolean -> key to WdkError.Detail.Bool(value)
+                is Number -> key to WdkError.Detail.Number(value.toDouble())
+                else -> null
+            }
+        }.toMap()
+
+        return WdkError.Worklet(WdkError.Code(code), name, message, details)
+    }
+
+    /** Reads an event of a module, or returns null if it is not one the core can read. */
+    private fun moduleEvent(data: ByteArray): WdkModuleEvent? {
+        val json = try { JSONObject(String(data, Charsets.UTF_8)) } catch (_: JSONException) { return null }
+        val module = json.opt("module") as? String ?: return null
+        val event = json.opt("event") as? String ?: return null
+
+        return WdkModuleEvent(module, event, json.opt("payload") as? String)
+    }
+
+    /** Reads the result of a method, which the worklet sends as JSON text. */
+    private fun methodResult(response: JSONObject, call: String): Any {
+        val resultJson = response.opt("result") as? String
+            ?: throw WdkError.InvalidResponse("Invalid $call response")
+        return try {
+            JSONTokener(resultJson).nextValue()
+        } catch (_: JSONException) {
+            throw WdkError.InvalidResponse("Invalid $call response")
+        }
     }
 
     // -- Public API --
 
+    /**
+     * Starts the worklet. This happens by itself on first use; call it to have the worklet
+     * running before other operations.
+     *
+     * @throws WdkError.Timeout If the worklet does not answer within [DEFAULT_READ_TIMEOUT].
+     */
     @Suppress("unused")
     suspend fun workletStart() {
-        call("workletStart", JSONObject())
+        call(Command.WORKLET_START, JSONObject(), DEFAULT_READ_TIMEOUT)
     }
 
+    /**
+     * Stops the worklet and waits for it to end.
+     *
+     * The calls that wait for an answer throw [WdkError.WorkletStopped]. The instance stays
+     * usable: the next call starts a new worklet, which has no wallet.
+     * To lock or switch a wallet, [dispose] is enough and keeps the worklet running.
+     *
+     * @return The exit code of the worklet, or null if none was running or it reported none.
+     */
+    @Suppress("unused")
+    suspend fun shutdown(): Int? = worklet.stop()
+
+    /**
+     * Generates entropy and encrypts it, for a new wallet.
+     *
+     * @param wordCount The number of words of the mnemonic: 12 or 24.
+     * @throws WdkError.Timeout If the worklet does not answer within [DEFAULT_READ_TIMEOUT].
+     */
     @Suppress("unused")
     suspend fun generateEntropyAndEncrypt(wordCount: Int): EntropyResult {
-        val result = call("generateEntropyAndEncrypt", JSONObject().apply {
+        val result = call(Command.GENERATE_ENTROPY_AND_ENCRYPT, JSONObject().apply {
             put("wordCount", wordCount)
-        })
+        }, DEFAULT_READ_TIMEOUT)
 
         return EntropyResult(
             encryptionKey = result.optString("encryptionKey")
@@ -273,22 +249,32 @@ class WdkCore internal constructor(
         )
     }
 
+    /**
+     * Decrypts entropy and returns its mnemonic.
+     *
+     * @throws WdkError.Timeout If the worklet does not answer within [DEFAULT_READ_TIMEOUT].
+     */
     @Suppress("unused")
     suspend fun getMnemonicFromEntropy(encryptedEntropy: String, encryptionKey: String): String {
-        val result = call("getMnemonicFromEntropy", JSONObject().apply {
+        val result = call(Command.GET_MNEMONIC_FROM_ENTROPY, JSONObject().apply {
             put("encryptedEntropy", encryptedEntropy)
             put("encryptionKey", encryptionKey)
-        })
+        }, DEFAULT_READ_TIMEOUT)
 
         return result.optString("mnemonic")
             .takeIf { it.isNotEmpty() } ?: throw WdkError.InvalidResponse("Invalid getMnemonicFromEntropy response")
     }
 
+    /**
+     * Derives the encrypted seed and entropy of a mnemonic, for an imported wallet.
+     *
+     * @throws WdkError.Timeout If the worklet does not answer within [DEFAULT_READ_TIMEOUT].
+     */
     @Suppress("unused")
     suspend fun getSeedAndEntropyFromMnemonic(mnemonic: String): SeedAndEntropyResult {
-        val result = call("getSeedAndEntropyFromMnemonic", JSONObject().apply {
+        val result = call(Command.GET_SEED_AND_ENTROPY_FROM_MNEMONIC, JSONObject().apply {
             put("mnemonic", mnemonic)
-        })
+        }, DEFAULT_READ_TIMEOUT)
 
         return SeedAndEntropyResult(
             encryptionKey = result.optString("encryptionKey")
@@ -302,20 +288,37 @@ class WdkCore internal constructor(
 
     @Suppress("unused")
     suspend fun initializeWDK(encryptionKey: String, encryptedSeed: String, config: String) {
-        call("initializeWDK", JSONObject().apply {
+        call(Command.INITIALIZE_WDK, JSONObject().apply {
             put("encryptionKey", encryptionKey)
             put("encryptedSeed", encryptedSeed)
             put("config", config)
         })
     }
 
+    /**
+     * Calls a method of the wallet account of a network.
+     *
+     * @param methodName The method of the account.
+     * @param network The network name of the configuration.
+     * @param accountIndex The index of the account.
+     * @param args The arguments, as a JSON string.
+     * @param options The options, as a JSON string.
+     * @param timeout The time to wait for the answer. Null waits without a deadline, which is
+     *   the default because the method can be one that moves funds. A value that is zero or
+     *   negative times out at once.
+     * @return The result, parsed from the JSON the worklet answers with.
+     * @throws WdkError.Timeout If the worklet does not answer within [timeout]. The worklet is
+     *   told to stop handling the call, but a method that already started may still finish:
+     *   after a send that timed out, check the account before sending again.
+     */
     @Suppress("unused")
     suspend fun callMethod(
         methodName: String,
         network: String,
         accountIndex: Int = 0,
         args: String? = null,
-        options: String? = null
+        options: String? = null,
+        timeout: Duration? = null
     ): Any {
         val params = JSONObject().apply {
             put("methodName", methodName)
@@ -325,52 +328,143 @@ class WdkCore internal constructor(
             if (options != null) put("options", options)
         }
 
-        val result = call("callMethod", params)
+        val result = call(Command.CALL_METHOD, params, timeout)
 
-        return result.opt("result")
-            ?: throw WdkError.InvalidResponse("Invalid callMethod response")
+        return methodResult(result, "callMethod")
     }
 
+    /**
+     * Returns the address of an account.
+     *
+     * @param timeout The time to wait for the answer. Null waits without a deadline. A value
+     *   that is zero or negative times out at once.
+     * @throws WdkError.Timeout If the worklet does not answer within [timeout].
+     */
     @Suppress("unused")
-    suspend fun getAddress(network: String, accountIndex: Int = 0): String {
+    suspend fun getAddress(
+        network: String,
+        accountIndex: Int = 0,
+        timeout: Duration? = DEFAULT_READ_TIMEOUT
+    ): String {
         val result = callMethod(
             methodName = "getAddress",
             network = network,
-            accountIndex = accountIndex
+            accountIndex = accountIndex,
+            timeout = timeout
         )
 
         return result as? String
             ?: throw WdkError.InvalidResponse("Invalid address format")
     }
 
+    /**
+     * Returns the balance of an account.
+     *
+     * @param timeout The time to wait for the answer. Null waits without a deadline. A value
+     *   that is zero or negative times out at once.
+     * @throws WdkError.Timeout If the worklet does not answer within [timeout].
+     */
     @Suppress("unused")
-    suspend fun getBalance(network: String, accountIndex: Int = 0): String {
+    suspend fun getBalance(
+        network: String,
+        accountIndex: Int = 0,
+        timeout: Duration? = DEFAULT_READ_TIMEOUT
+    ): String {
         val result = callMethod(
             methodName = "getBalance",
             network = network,
-            accountIndex = accountIndex
+            accountIndex = accountIndex,
+            timeout = timeout
         )
 
         return result as? String
             ?: throw WdkError.InvalidResponse("Invalid balance format")
     }
 
+    // -- Modules --
+
+    /**
+     * Calls a method of a module hosted in the worklet.
+     *
+     * @param methodName The method of the module.
+     * @param module The module name of the configuration, for example `"addressBook"`.
+     * @param args The arguments, as a JSON array string. A value that is not an array is passed
+     *   as the only argument.
+     * @param timeout The time to wait for the answer. Null waits without a deadline. A value
+     *   that is zero or negative times out at once.
+     * @return The result, parsed from the JSON the worklet answers with. Binary values arrive
+     *   as hex strings.
+     * @throws WdkError.Worklet With the code `BAD_REQUEST` if the module is not bundled or not
+     *   initialized or has no such method, `METHOD_NOT_ALLOWED` for a method outside the allowed
+     *   list, `WDK_MANAGER_INIT` if the module failed to start, `MODULE_ERROR` if the method
+     *   throws.
+     * @throws WdkError.Timeout If the worklet does not answer within [timeout].
+     */
+    @Suppress("unused")
+    suspend fun callModule(
+        methodName: String,
+        module: String,
+        args: String? = null,
+        timeout: Duration? = null
+    ): Any {
+        val params = JSONObject().apply {
+            put("module", module)
+            put("method", methodName)
+            if (args != null) put("args", args)
+        }
+
+        val result = call(Command.CALL_MODULE, params, timeout)
+
+        return methodResult(result, "callModule")
+    }
+
+    /**
+     * The events the modules send.
+     *
+     * A collector receives the events sent while it collects, also after the worklet was
+     * replaced. A collector that falls behind keeps the newest [MODULE_EVENT_BUFFER_SIZE] events
+     * and loses older ones. The flow never completes: cancel its collection to stop.
+     *
+     * @param module The module to listen to. With null, every module.
+     */
+    @Suppress("unused")
+    fun moduleEvents(module: String? = null): Flow<WdkModuleEvent> =
+        if (module == null) events.asSharedFlow() else events.filter { it.module == module }
+
     @Suppress("unused")
     suspend fun registerWallet(config: String): List<String> {
-        val result = call("registerWallet", JSONObject().apply {
+        val result = call(Command.REGISTER_WALLET, JSONObject().apply {
             put("config", config)
         })
 
         val blockchainsString = result.optString("blockchains")
             .takeIf { it.isNotEmpty() } ?: throw WdkError.InvalidResponse("Invalid registerWallet response")
 
-        val blockchainsArray = org.json.JSONArray(blockchainsString)
-        return (0 until blockchainsArray.length()).map { blockchainsArray.getString(it) }
+        return try {
+            val blockchainsArray = JSONArray(blockchainsString)
+            (0 until blockchainsArray.length()).map { blockchainsArray.getString(it) }
+        } catch (_: JSONException) {
+            throw WdkError.InvalidResponse("Invalid blockchains format")
+        }
     }
 
     @Suppress("unused")
     suspend fun registerProtocol(config: String) {
-        call("registerProtocol", JSONObject().apply {
+        call(Command.REGISTER_PROTOCOL, JSONObject().apply {
+            put("config", config)
+        })
+    }
+
+    /**
+     * Disposes the wallets of some networks and registers them again with a new configuration,
+     * on an already initialized WDK instance. The seed, the other wallets and the modules are
+     * kept.
+     *
+     * @param config WDK configuration JSON string, holding only the networks to reset.
+     */
+    @Suppress("unused")
+    suspend fun resetWallets(config: String) {
+        call(Command.RESET_WDK_WALLETS, JSONObject().apply {
             put("config", config)
         })
     }
@@ -378,85 +472,34 @@ class WdkCore internal constructor(
     /**
      * Disposes and unregisters wallets, erasing sensitive data from memory.
      *
-     * @param blockchains The blockchains to dispose. When null (the default), every registered
-     *   wallet is disposed and the underlying WDK instance is torn down. When a list is supplied,
-     *   only those wallets are unregistered.
+     * The worklet keeps running, ready for [initializeWDK]; [shutdown] stops it.
+     *
+     * @param blockchains The blockchains to dispose. When null or empty (the default), the seed
+     *   and every registered wallet are wiped. When a list is supplied, only those wallets are
+     *   unregistered.
      */
     @Suppress("unused")
     suspend fun dispose(blockchains: List<String>? = null) {
-        call("dispose", JSONObject().apply {
-            if (blockchains != null) {
-                put("blockchains", org.json.JSONArray(blockchains))
+        call(Command.DISPOSE, JSONObject().apply {
+            if (!blockchains.isNullOrEmpty()) {
+                put("blockchains", JSONArray(blockchains))
             }
         })
     }
 
-    // -- Lifecycle --
-    //
-    // Teardown order:
-    //   1. Stop the ALooper readable poll  (no more read callbacks)
-    //   2. Cancel reader coroutine & reject all pending deferreds
-    //   3. Quit handler thread             (ALooper exits)
-    //   4. ipc.close()                     (bare_ipc_destroy — close dup'd FDs)
-    //   5. worklet.terminate()             (V8 teardown — safe with bare-crypto >= 1.13.7
-    //                                       and bare-tls >= 3.1.4 which pin themselves via
-    //                                       RTLD_NODELETE so pthread_key destructors stay
-    //                                       valid even after V8 unloads its module refs)
+    companion object {
+        /**
+         * The time a read call waits for its answer unless the call says otherwise.
+         * The calls that change the wallet have no deadline, and neither has [callMethod] unless
+         * it is given one: a method can move funds, and then it is safer to wait, or to cancel
+         * and check the account, than to report a failure that may not be one.
+         */
+        val DEFAULT_READ_TIMEOUT: Duration = 30.seconds
 
-    override fun close() {
-        if (closed.getAndSet(true)) return
+        /** The number of events a collector of [moduleEvents] keeps while it falls behind. */
+        const val MODULE_EVENT_BUFFER_SIZE = 256
 
-        val handler = ipcHandler
-        val localIpc = ipc
-        ipcHandler = null
-
-        // 1. Unregister ALooper readable poll on the handler thread
-        if (handler != null && localIpc != null) {
-            try {
-                val latch = CountDownLatch(1)
-                handler.post {
-                    try { localIpc.readable(null) } catch (_: Exception) {}
-                    latch.countDown()
-                }
-                latch.await(1, TimeUnit.SECONDS)
-            } catch (_: Exception) {}
-        }
-
-        // 2. Cancel reader & reject pending
-        readerJob?.cancel()
-        readerScope.cancel()
-        rejectAllPending(WdkError.IpcError("Connection closed"))
-        incomingData.clear()
-
-        // 3. Stop handler thread (quits the ALooper, prevents further native callbacks)
-        val thread = ipcThread
-        ipcThread = null
-        thread?.quitSafely()
-        thread?.join(2000)
-
-        // 4. Destroy IPC (closes dup'd file descriptors)
-        try { localIpc?.close() } catch (_: Exception) {}
-        ipc = null
-
-        if (isWorkletStarted) {
-            try { worklet.terminate() } catch (_: Exception) {}
-        }
-        isWorkletStarted = false
-    }
-
-    @Suppress("unused")
-    fun suspend() {
-        if (closed.get()) return
-        worklet.suspend()
-    }
-
-    @Suppress("unused")
-    fun resume() {
-        if (closed.get()) return
-        worklet.resume()
-    }
-
-    private companion object {
-        const val BUNDLE_ASSET_NAME = "wdk.bundle"
+        /** The name reported for an error the worklet sent without its description. */
+        private const val DEFAULT_ERROR_NAME = "Error"
     }
 }
