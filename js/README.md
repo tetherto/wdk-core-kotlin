@@ -5,7 +5,7 @@ This folder holds what the Gradle plugin installs into an app to generate its wo
 | File | What it is |
 | --- | --- |
 | `package.json` | The pins: the bundler, the worklet and the Bare runtime packages |
-| `package-lock.json` | The exact version of every package those pins bring (142 entries) |
+| `package-lock.json` | The exact version of every package those pins bring (141 entries) |
 | `client-extension.js` | What the bundler appends to the generated Kotlin client: `WdkCore(context)` and the `WdkCore` type alias |
 
 ## What a build does with it
@@ -15,14 +15,14 @@ This folder holds what the Gradle plugin installs into an app to generate its wo
 3. `wdk-worklet-bundler generate --config wdk.config.js --install --client-extension client-extension.js`, with a configuration that lays `transport: 'bare-rpc'`, `language: 'kotlin'`, the engine and the ABIs over the app's `wdk.config.js`.
 4. The generated Kotlin code, the bundle and the addons are handed to the Android build.
 
-`--install` adds the packages the app's configuration names (`@tetherto/wdk`, the wallet modules) at their newest version. The packages of the lockfile keep their versions; in the runs of this release the wallets added 55 packages, none of them with native code.
+`--install` adds the packages the app's configuration names (`@tetherto/wdk`, the wallet modules) at their newest version, together with the packages they depend on. The packages of the lockfile keep their versions. What the wallets bring is not held by this lockfile, native addons included: a new release of a wallet package can add or move one.
 
 ## Pins
 
 | Package | Pin |
 | --- | --- |
-| `@tetherto/wdk-worklet-bundler` | `github:claudiovb/wdk-worklet-bundler#f41b91e` |
-| `@tetherto/pear-wrk-wdk` | `github:claudiovb/pear-wrk-wdk#8de889c` |
+| `@tetherto/wdk-worklet-bundler` | `github:claudiovb/wdk-worklet-bundler#f91bdb9` (bare-stow 0.4.0) |
+| `@tetherto/pear-wrk-wdk` | `github:claudiovb/pear-wrk-wdk#fd16558` |
 | `bare-stow-runtime` | `0.1.2` |
 | `bare-wdk-runtime` | `3.0.2`, also as the override of `bare-node-runtime` |
 

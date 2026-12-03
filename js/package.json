@@ -6,12 +6,12 @@
     "node": "^22.21.0 || >=24.9.0"
   },
   "dependencies": {
-    "@tetherto/pear-wrk-wdk": "git+https://github.com/claudiovb/pear-wrk-wdk.git#8de889cf3bd2fb3a6ab4289f725cab1b3049023f",
+    "@tetherto/pear-wrk-wdk": "git+https://github.com/claudiovb/pear-wrk-wdk.git#fd16558d53c24925b51e5756bc3ee443fff15f81",
     "bare-stow-runtime": "0.1.2",
     "bare-wdk-runtime": "3.0.2"
   },
   "devDependencies": {
-    "@tetherto/wdk-worklet-bundler": "git+https://github.com/claudiovb/wdk-worklet-bundler.git#f41b91e94bbf78b28ee4f3c0a4725a886c37bd21"
+    "@tetherto/wdk-worklet-bundler": "git+https://github.com/claudiovb/wdk-worklet-bundler.git#f91bdb9f4073ae550a6e4b1f8b4a5aba33e1e0a2"
   },
   "overrides": {
     "bare-node-runtime": "npm:bare-wdk-runtime@3.0.2"
