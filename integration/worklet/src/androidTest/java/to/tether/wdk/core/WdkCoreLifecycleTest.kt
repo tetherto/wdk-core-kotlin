@@ -50,9 +50,12 @@ class WdkCoreLifecycleTest {
         try {
             initializeEthereum(wdk)
 
-            // Act: the worklet is killed without the core being told. A call made in the instant
-            // it goes may still reach it and fail; the one after it must not.
+            // Act: the worklet is killed without the core being told, and has ended. The first
+            // call after that may still meet the dead worklet and fail; the one after it must not.
+            // Without the wait a slow device still answers the first call from the dying worklet,
+            // and it is the second call that meets its end.
             worklets[0].terminate()
+            worklets[0].wait()
             val firstError = runCatching { wdk.workletStart() }.exceptionOrNull()
             wdk.workletStart()
             val withoutWallet = runCatching { wdk.getAddress("ethereum") }.exceptionOrNull()
