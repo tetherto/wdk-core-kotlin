@@ -3,9 +3,14 @@
 jdk:
   - openjdk17
 before_install:
-  # The library takes libc++_shared.so from the newest NDK of the Android SDK. JitPack's image
-  # comes with an older one (27.2 in December 2026); this adds the one the releases are tested
-  # with (r28c).
-  - android sdk install "ndk;28.2.13676358"
+  # The library takes libc++_shared.so from the newest NDK of the Android SDK. JitPack builds on
+  # more than one image: one has an older NDK and the current SDK tools, another has no NDK and
+  # tools that cannot install one. So the NDK the releases are tested with (r28c) is put into
+  # the SDK without any of those tools. The checksum is the SHA-256 of the archive whose SHA-1
+  # Google publishes in its repository index (a7b54a5de87fecd125a17d54f73c446199e72a64).
+  - SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+  - curl -fsSL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r28c-linux.zip
+  - echo "dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f  ndk.zip" | sha256sum -c && unzip -q ndk.zip && mkdir -p "$SDK/ndk" && rm -rf "$SDK/ndk/28.2.13676358" && mv android-ndk-r28c "$SDK/ndk/28.2.13676358"
+  - rm -f ndk.zip
 install:
   - ./gradlew publishToMavenLocal
