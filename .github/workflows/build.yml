@@ -52,7 +52,7 @@ jobs:
       - run: ./gradlew --no-daemon compileDebugKotlin testDebugUnitTest assembleRelease :plugin:build
 
   worklet:
-    name: Worklet tests (${{ matrix.engine }})
+    name: Worklet tests (${{ matrix.engine }}, API ${{ matrix.api-level }})
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -60,6 +60,8 @@ jobs:
       fail-fast: false
       matrix:
         engine: [v8, quickjs]
+        # 29 is the minSdk of the library, 36 its compileSdk.
+        api-level: [29, 35, 36]
     steps:
       - uses: actions/checkout@v4
 
@@ -75,7 +77,7 @@ jobs:
 
       - uses: android-actions/setup-android@v4
 
-      - run: sdkmanager "platforms;android-36" "platform-tools" "emulator" "system-images;android-36;google_apis;x86_64"
+      - run: sdkmanager "platforms;android-36" "platform-tools" "emulator" "system-images;android-${{ matrix.api-level }};google_apis;x86_64"
 
       - uses: gradle/actions/setup-gradle@v6
 
@@ -88,7 +90,7 @@ jobs:
 
       - name: Start an emulator
         run: |
-          echo no | avdmanager create avd --force --name ci --device pixel_6 --package "system-images;android-36;google_apis;x86_64"
+          echo no | avdmanager create avd --force --name ci --device pixel_6 --package "system-images;android-${{ matrix.api-level }};google_apis;x86_64"
           nohup "$ANDROID_HOME/emulator/emulator" -avd ci -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect -memory 4096 > emulator.log 2>&1 &
           "$ANDROID_HOME/platform-tools/adb" wait-for-device
@@ -106,7 +108,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: worklet-tests-${{ matrix.engine }}
+          name: worklet-tests-${{ matrix.engine }}-api-${{ matrix.api-level }}
           path: |
             integration/*/build/reports/androidTests
             integration/.wdk/*.log
