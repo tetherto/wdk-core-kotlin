@@ -6,10 +6,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import to.tether.wdk.worklet.WdkCore
+import java.net.InetAddress
+import java.net.ServerSocket
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -21,14 +24,30 @@ import kotlin.time.Duration.Companion.milliseconds
 @RunWith(AndroidJUnit4::class)
 class WdkCoreDeadlineTest {
 
-    /** A core with the test wallet on a provider that never answers, so that a balance read waits. */
+    // A provider that never answers: a local port that takes connections and says nothing, so
+    // that a balance read waits whatever network the device has.
+    private val silentProvider = ServerSocket(0, 50, InetAddress.getByName(LOOPBACK))
+
+    @After
+    fun closeTheProvider() = silentProvider.close()
+
+    /** A core with the test wallet on the silent provider. */
     private suspend fun createInitializedWdkCore(): WdkCore {
         val wdk = WdkCore(InstrumentationRegistry.getInstrumentation().targetContext)
         val secrets = wdk.getSeedAndEntropyFromMnemonic(TEST_MNEMONIC)
         wdk.initializeWDK(
             encryptionKey = secrets.encryptionKey,
             encryptedSeed = secrets.encryptedSeedBuffer,
-            config = SILENT_PROVIDER_CONFIG
+            config = """
+                {
+                    "networks": {
+                        "ethereum": {
+                            "blockchain": "ethereum",
+                            "config": { "chainId": 1, "provider": "http://$LOOPBACK:${silentProvider.localPort}" }
+                        }
+                    }
+                }
+            """.trimIndent()
         )
         return wdk
     }
@@ -86,8 +105,11 @@ class WdkCoreDeadlineTest {
     }
 
     private companion object {
-        /** Long enough for the request to reach the worklet, short against a provider that never answers. */
+        /** Long enough for the request to reach the worklet and the provider. */
         val DEADLINE = 500.milliseconds
+
+        /** Named as an IPv4 address: Android's default loopback address is the IPv6 one. */
+        const val LOOPBACK = "127.0.0.1"
 
         const val TIMEOUT_MESSAGE = "Timeout: the worklet did not answer within the deadline of the call"
 
@@ -96,17 +118,5 @@ class WdkCoreDeadlineTest {
 
         /** The first Ethereum account of the BIP39 test mnemonic (m/44'/60'/0'/0/0). */
         const val KNOWN_ADDRESS = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
-
-        /** 10.255.255.1 is an address no host answers on: a connection to it waits until it is given up. */
-        val SILENT_PROVIDER_CONFIG = """
-            {
-                "networks": {
-                    "ethereum": {
-                        "blockchain": "ethereum",
-                        "config": { "chainId": 1, "provider": "http://10.255.255.1:8545" }
-                    }
-                }
-            }
-        """.trimIndent()
     }
 }
