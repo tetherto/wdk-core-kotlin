@@ -1,6 +1,8 @@
 # Build artifacts
 build/
 .gradle/
+# Output folder of the Java extension of VS Code and of Eclipse (not used by Gradle)
+bin/
 /captures/
 *.iml
 .externalNativeBuild/

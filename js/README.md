@@ -21,13 +21,13 @@ This folder holds what the Gradle plugin installs into an app to generate its wo
 
 | Package | Pin |
 | --- | --- |
-| `@tetherto/wdk-worklet-bundler` | `github:claudiovb/wdk-worklet-bundler#f91bdb9` (bare-stow 0.4.0) |
-| `@tetherto/pear-wrk-wdk` | `github:claudiovb/pear-wrk-wdk#fd16558` |
+| `@tetherto/wdk-worklet-bundler` | `1.0.0-rc.0` (bare-stow 0.4.0) |
+| `@tetherto/pear-wrk-wdk` | `1.0.0-rc.0` |
 | `bare-stow-runtime` | `0.1.2` |
 | `bare-wdk-runtime` | `3.0.2`, also as the override of `bare-node-runtime` |
 
-The two git pins are replaced by published versions before the release is tagged. The versions of bare-kit-kotlin, bare-stow-host-kotlin and bare-rpc-kotlin are in [`gradle.properties`](../gradle.properties) at the root.
+The versions of bare-kit-kotlin, bare-stow-host-kotlin and bare-rpc-kotlin are in [`gradle.properties`](../gradle.properties) at the root.
 
 ## Changing a pin
 
-Edit `package.json`, then run `npm install` in this folder with Node.js `^22.21.0` or `>=24.9.0` and commit `package.json` and `package-lock.json` (`node_modules/` is ignored). Run the tests of [`integration/`](../integration) on both engines afterwards: the lockfile decides the version of every native addon in the app.
+Edit `package.json`, then run `npm install` in this folder with Node.js `^22.21.0` or `>=24.9.0` and commit `package.json` and `package-lock.json` (`node_modules/` is ignored). Run the tests of [`integration/`](../integration) on both engines afterwards: the lockfile decides the version of the native addons the toolchain and the worklet bring.
