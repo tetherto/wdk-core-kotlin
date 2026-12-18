@@ -1,0 +1,116 @@
+name: build
+
+on:
+  push:
+    # The branch of phase 3b is listed so that the checks run before its pull request is open.
+    branches: [main, feat/bare-stow-core]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wrapper:
+    name: Gradle wrapper
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # gradle-wrapper.jar is a binary that a review cannot read. This compares it with the
+      # checksums Gradle publishes for its releases.
+      - uses: gradle/actions/wrapper-validation@v6
+
+  test:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v4
+
+      - run: sdkmanager "platforms;android-36"
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # compileDebugKotlin is the command of the CodeQL workflow, which runs only on pull requests
+      # into main: running it here shows a break of that build on the branch. The unit tests run
+      # on the JVM against a worklet in memory, so they need no Node and no device.
+      # assembleRelease builds the AAR, which takes libc++_shared.so from the newest NDK of the
+      # runner's Android SDK.
+      - run: ./gradlew --no-daemon compileDebugKotlin testDebugUnitTest assembleRelease :plugin:build
+
+  worklet:
+    name: Worklet tests (${{ matrix.engine }}, API ${{ matrix.api-level }})
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [v8, quickjs]
+        # 29 is the minSdk of the library, 36 its compileSdk.
+        api-level: [29, 35, 36]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # The plugin generates the worklet with Node.js.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: android-actions/setup-android@v4
+
+      - run: sdkmanager "platforms;android-36" "platform-tools" "emulator" "system-images;android-${{ matrix.api-level }};google_apis;x86_64"
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # Without this the emulator has no hardware acceleration on the runner and does not boot in time.
+      - name: Let the runner user use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Start an emulator
+        run: |
+          echo no | avdmanager create avd --force --name ci --device pixel_6 --package "system-images;android-${{ matrix.api-level }};google_apis;x86_64"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd ci -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -memory 4096 > emulator.log 2>&1 &
+          "$ANDROID_HOME/platform-tools/adb" wait-for-device
+          timeout 600 bash -c 'until [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 5; done'
+
+      # The tests of integration/ run a real worklet: the library module holds the suite, and the
+      # app module takes the worklet from that library. None of them needs a network outside the
+      # emulator.
+      - run: ./gradlew --no-daemon -p integration connectedDebugAndroidTest -Pwdk.engine=${{ matrix.engine }}
+
+      - name: Keep the device log
+        if: failure()
+        run: '"$ANDROID_HOME/platform-tools/adb" logcat -d > logcat.txt || true'
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: worklet-tests-${{ matrix.engine }}-api-${{ matrix.api-level }}
+          path: |
+            integration/*/build/reports/androidTests
+            integration/.wdk/*.log
+            emulator.log
+            logcat.txt

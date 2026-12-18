@@ -1,6 +1,8 @@
 # Build artifacts
 build/
 .gradle/
+# Output folder of the Java extension of VS Code and of Eclipse (not used by Gradle)
+bin/
 /captures/
 *.iml
 .externalNativeBuild/
@@ -43,3 +45,6 @@ js/android-addons/
 *.keystore
 *.p12
 google-services.json
+
+# The work folder of the Gradle plugin
+.wdk/

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The deadline tests need a call that waits: a balance read from a local port that never answers.
+         Android asks for this permission to open any socket, also one on the device itself. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+</manifest>

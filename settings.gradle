@@ -10,6 +10,9 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // bare-rpc-kotlin and bare-stow-host-kotlin are published here only.
+        maven { url = 'https://jitpack.io' }
     }
 }
 rootProject.name = "wdk-core-kotlin"
+include ":plugin"
